@@ -18,6 +18,7 @@ rate_curve.py           measured kbit/s against quality, every field charged
 transform_check.py      the transform's own proof: kernel match + full-signal OLA
 ab_codec.py             A/B generator, the protocol that produces every listening file
 gainfit_es.py           re-scores any file under a fitted gain (see "Rulers")
+rsc3_ear.py             excitation score (EAR). ES cannot hear a quiet band
 audible_sweep.py        quality vs budget, scored in audible-error units
 hf_audit.py             bits / signal / error / audible-error per frequency band
 fill_experiment.py      noise-fill, priced per run of dead bands, at equal bitrate
@@ -71,7 +72,7 @@ an RSC3 *budget*, and budgets here run roughly 7x light, because the container c
 
 ## Rulers
 
-The codec's quality is decided by two numbers and one window:
+The codec's quality is decided by three numbers and one window:
 
 1. **Gain-fitted ES.** Fit the least-squares gain, then measure what's left. Without the
    fit, a coherent level offset is charged as error and caps ES at whatever that offset
@@ -85,7 +86,35 @@ The codec's quality is decided by two numbers and one window:
 2. **Audible error.** `sum max(0, E_bin - THR_bin)` where THR is the masking threshold of
    the *original* signal, shared by both arms so neither is graded against its own curve.
    This is the number that agrees with listening; raw ES is for spotting bugs.
-3. **The spectrogram, and your ears.** Both have beaten the metrics four separate times,
+   It is still a sum of linear power, so a band 40 dB down cannot move it either.
+3. **EAR.** `rsc3_ear.py ref.wav test.wav`. Lower is better, and 0 means the excitation
+   patterns match past 1 dB. Each live Glasberg-Moore cam counts once, on short frames,
+   with skirts of 10 dB/cam toward higher cams and 25 dB/cam toward lower ones, on the
+   0.00437 scale. The codec's masker list is not an input. Flatness is its own column,
+   so a tone replaced by noise shows up there and is not charged as a hole.
+
+   `rsc3_ear.py --self-test` builds the two cases ES gets backwards:
+
+   | probe | ES | EAR | worst cam |
+   |---|---:|---:|---:|
+   | partial 40 dB down, deleted | 40.0 | 6.0 | 39.0 |
+   | 2-8 kHz band, silenced | 0.0 | 37.1 | 39.0 |
+   | that band, same spectrum, new waveform | -3.0 | 0.8 | 1.6 |
+   | 3 kHz sine replaced by noise in its cam | -3.0 | 1.7 | 5.8 |
+   | that sine deleted | 0.0 | 36.5 | 39.0 |
+
+   ES calls the quiet deletion clean, and it prefers the hole to the fill. EAR does
+   the opposite. A 1-sample delay of the 3 kHz sine leaves EAR at 0 and ES at 8.3, so
+   alignment stays on ES. Noise 20 dB under the same bands scores 0.01. A -12 dB copy
+   of a burst, placed one analysis window early, scores EAR 10.8 with p95 38.9. On the
+   first 8 s of `beep.wav` channel 0, zeroing everything above 4 kHz leaves ES at 12.7
+   and EAR at 9.6, worst cam 37.4.
+
+   It is not a MOS. There is no forward masking, so an early smear is charged even when
+   a loud attack would have hidden a short one. The gain fit is the same least-squares
+   correction as ES, refused when the correlation is under 0.5 so an uncorrelated fill
+   is not scaled down into a hole.
+4. **The spectrogram, and your ears.** Both have beaten the metrics four separate times,
    which makes them a required stage, not a formality.
 
 Two rules fall out of this and they are non-negotiable in this directory: a result that
