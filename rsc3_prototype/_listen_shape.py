@@ -1,7 +1,14 @@
 """Listening pairs for the shape ladder: flat, blk16, bins. The rulers are blind on this axis
 (ES and audible error agree to a decimal across arms), so the decision has to be made by ear.
 The audio is the arm's own decode path: reconstruct with flat fill, overlay shaped levels, then
-synthesise the way the score does - same X the rate and density columns were measured on."""
+synthesise the way the score does - same X the rate and density columns were measured on.
+
+RETIRED, and the reason is worth keeping. This ladder paints `reg = band_hz >= 14e3` with a 16-band
+word, at a budget of its own choosing, through `_shaped_hf`, which is a harness rather than the
+encoder. None of that is the shipped rule any more: the region is band centres above 2 kHz, a word
+covers 4 bands, and the levels are capped by `shape_level_cap`. So the clips it writes are a
+different codec's audio, and the README cannot point at them. `_listen_fill.py` is the version that
+points at files: it runs the two CLIs on the four arms and hands over exactly what the audit read."""
 import os
 import sys
 import wave

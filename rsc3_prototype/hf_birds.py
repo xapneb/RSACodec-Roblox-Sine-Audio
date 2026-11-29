@@ -30,7 +30,13 @@ BIRD_DROP = 20.0
 def analyse_file(path, sr):
     x, _ = librosa.load(path, sr=sr, mono=True)
     x = np.asarray(x, np.float64)
-    A = r3.analyse(x, N2)[0]
+    # Amplitude domain, like `allocate` and like the coefficients this file compares against.
+    # `band_steps` reproduces amplitude-domain coefficients, so leaving A on the raw transform scale
+    # (a constant +60.2 dB) makes `err = A - X` equal to A: every band's "error share" then prints
+    # equal to its "signal share", which is what it did before this line existed, and the absolute
+    # `BIRD_FLOOR` in `lone_count` then hides quiet source bins and reports their absence as the
+    # decoder's fault.
+    A = r3.amplitude(r3.analyse(x, N2)[0], N2)
     return x, A
 
 

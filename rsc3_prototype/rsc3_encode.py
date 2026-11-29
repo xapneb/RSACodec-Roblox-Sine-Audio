@@ -45,6 +45,17 @@ BAND_NARROW = 64
 BAND_NARROW_MAX_BPF = 853.0
 
 
+def auto_width(bpf):
+    """The band width `--band-width auto` picks for a frame budget in bits per frame.
+
+    Kept as a function, not two lines inside `main`, because the probes that price a field have to
+    ask the same question the writer asked. A probe holding its own copy of this rule is how the
+    shape-field price in the README went stale: it measured 16-bin bands for a day and the encoder
+    wrote 32-wide ones the whole time, and the number looked plausible the entire way."""
+    w = BAND_NARROW if bpf <= BAND_NARROW_MAX_BPF else BAND_AUTO
+    return BAND_AUTO if w > BAND_MAX else w
+
+
 def read_wav(path):
     with wave.open(path, "rb") as wf:
         sr = wf.getframerate()
@@ -446,12 +457,16 @@ def main():
                          "about one band in five above the mask")
     shape = ap.add_mutually_exclusive_group()
     shape.add_argument("--fill-shape", dest="fill_shape", action="store_true",
-                       help="noise-fill dense dead bands above the shape cutoff at their own "
-                            "energy (the default whenever fill is on). A sparse partial or a "
-                            "block far below the frame is left to the flat fill. Side info, "
-                            "not mantissa bits")
+                       help="give dense dead bands above the shape cutoff a level word of their "
+                            "own instead of the one word a whole run shares, so the noise can "
+                            "follow the mask's curve (the default whenever fill is on). A dead "
+                            "band's word is capped at what its own quietest bin can hide, not at "
+                            "the band's energy: uncapped, measured through files, 35.9% of the "
+                            "bins it filled sat above the mask that was supposed to hide them. "
+                            "Side info, not mantissa bits")
     shape.add_argument("--no-fill-shape", dest="fill_shape", action="store_false",
-                       help="leave dead high bands to the flat fill")
+                       help="leave the dead bands in the shape region to the flat run word, which "
+                            "is what every file wrote before this field existed")
     ap.set_defaults(fill_shape=None)
     ap.add_argument("--band-width", dest="band_width",
                     default="auto",
@@ -525,9 +540,7 @@ def main():
         WIDTH = w
     else:
         bpf = args.budget if args.budget else args.bitrate * 1000.0 / (sr / (N2 // 2))
-        WIDTH = BAND_NARROW if bpf <= BAND_NARROW_MAX_BPF else BAND_AUTO
-        if WIDTH > BAND_MAX:
-            WIDTH = BAND_AUTO
+        WIDTH = auto_width(bpf)
     r3.BAND_WIDTH = WIDTH
     out = args.output or (os.path.splitext(args.input)[0] + ".rsc3")
     print(f"RSC3 encode   {args.input}", flush=True)

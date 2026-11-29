@@ -1,11 +1,18 @@
 """
-What the mask actually allows, band by band, above 9 kHz - and how far the shipped flat run word
-sits under that.
+What the mask actually allows, band by band - and how far the shipped flat run word sits under that.
 
 The shape field is justified by one sentence: "a flat run is pinned by its tightest bin, so the
 region decodes under what its own mask allows." That is either true or it is a story, and the only
 way to tell is to print, on real frames, each dead band's own ceiling next to what the decoder
 plays there, and see which end of the run is tight.
+
+The geometry is taken the way the encoder takes it - the band width off `auto_width(bpf)` and the
+band depths off `band_bits` - because the claim is about the file that ships. This probe used to pin
+16-bin bands, which is 4x narrower than the 10 kbit/s default now, and a narrower band is pinned by
+fewer bins, so it was reporting the milder version of the effect it exists to measure.
+
+Usage:  python _ceiling_probe.py SRC BPF FRAME
+        BPF is the frame budget in bits per frame, the number the encoder prints as `budget`.
 """
 import os
 import sys
@@ -17,13 +24,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LAB = os.path.join(os.path.dirname(HERE), "rsc2_testing_lab")
 sys.path.insert(0, HERE)
 import rsc3_codec as r3
+import rsc3_encode as enc
 import rsc3_stream as st
 
 N2 = 4096
-W = 16
 src = sys.argv[1] if len(sys.argv) > 1 else "cam15.wav"
-fr = int(sys.argv[2]) if len(sys.argv) > 2 else 100
-br = int(sys.argv[3]) if len(sys.argv) > 3 else 37
+bpf = float(sys.argv[2]) if len(sys.argv) > 2 else 155.0
+fr = int(sys.argv[3]) if len(sys.argv) > 3 else 100
+W = enc.auto_width(bpf)
+enc.WIDTH = r3.BAND_WIDTH = W
 
 wf = wave.open(os.path.join(LAB, src), "rb")
 sr = wf.getframerate()
@@ -36,8 +45,7 @@ A3 = A.reshape(nfr, nb, W)
 thr = r3.threshold_dbfs(20 * np.log10(np.maximum(np.abs(A), 1e-30)), sr, nc,
                         psycho=True).reshape(nfr, nb, W)
 cap = st.band_fill_cap(A3[fr], thr[fr])
-b = np.clip(r3.allocate(A[fr:fr + 1], sr, br, psycho=True).reshape(nb, W).max(axis=1)
-            .astype(np.int64), 0, 16)
+b = enc.band_bits(A[fr:fr + 1], sr, bpf, True).reshape(nb).astype(np.int64)
 hz = (np.arange(nc) * (sr / N2)).reshape(nb, W).mean(axis=1)
 runs = st.dead_runs(b)
 words = st.run_fill_words(cap, b, "safe")
@@ -47,6 +55,9 @@ lvl = 10 * np.log10(np.maximum((Xf.reshape(nb, W) ** 2).mean(axis=-1), 1e-300))
 
 print(f"{src} frame {fr}   dead bands above 9 kHz   ({int(b.size)} bands, "
       f"{int((b == 0).sum())} dead)")
+print(f"  geometry: {W}-bin bands  {nb} bands  {bpf:.0f} b/f  mono left channel, no mid/side"
+      f"  (the shipped file is stereo and codes the mid, so this is a close reading of one channel,"
+      f" not the file)")
 print("  band   kHz   own ceiling   decoder plays   under by")
 for r, (code, tilt) in zip(runs, words):
     if hz[r].max() < 9000:
@@ -65,11 +76,15 @@ for r, (code, tilt) in zip(runs, words):
 # and fill_level() reports -1e9 for it, which averages to nonsense if you let it in.
 print("\nshipped flat word, distance from each dead band's own ceiling, frames 20..70:")
 print("   region      n    median gap   mean gap   % > 10 dB under")
-for lo, hi in ((9e3, 12e3), (12e3, 14e3), (14e3, 18e3), (18e3, 20e3), (20e3, 24e3)):
+# The same regions the shape field is drawn over, not the 9 kHz-and-up window an earlier version
+# looked at: the field's region starts at the first band centre above SHAPE_F0, which is 2 kHz, so a
+# table that only reports above 9 kHz is measuring the tail of the thing and calling it the whole.
+for lo, hi in ((2e3, 5e3), (5e3, 10e3), (10e3, 14e3), (14e3, 18e3), (18e3, 24e3)):
     gaps, n = [], 0
     for f in range(20, min(70, nfr)):
-        bf = np.clip(r3.allocate(A[f:f + 1], sr, br, psycho=True).reshape(nb, W).max(axis=1)
-                     .astype(np.int64), 0, 16)
+        # The writer's own per-frame count, at this probe's band width. `allocate` here was a
+        # leftover from when the probe passed a raw bit rate, and the name it used no longer exists.
+        bf = enc.band_bits(A[f:f + 1], sr, bpf, True).reshape(nb).astype(np.int64)
         capf = st.band_fill_cap(A3[f], thr[f])
         wfs = st.run_fill_words(capf, bf, "safe")
         lvf = np.full(nb, -1e9)

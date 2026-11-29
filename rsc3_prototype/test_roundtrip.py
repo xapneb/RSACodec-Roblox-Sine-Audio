@@ -18,6 +18,7 @@ grammar is most stressed and where a wrong field width survives longest.
 Run:  python test_roundtrip.py
 """
 import os
+import re
 import subprocess
 import sys
 import wave
@@ -64,9 +65,21 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     wav = f"_rt_{kbps}{tag}.wav"
     out = run(os.path.join(".", "rsc3_encode.py"), os.path.join(LAB, src), "-o", tmp,
               "--bitrate", str(kbps), *extra)
-    enc_es = float([t for t in out.split("ES ") if "dB" in t][0].split()[0])
-    line = [t for t in out.splitlines() if "kbit/s per channel" in t]
-    enc_kbps = float(line[0].split()[0]) if line else 0.0
+    # The encoder's own ES, matched as a number rather than carved out of the text. The old form
+    # was out.split("ES ") and the first chunk that contained "dB", which worked right up until
+    # the encoder started printing "output peak +4.11 dBFS   playback gain -4.11 dB" ABOVE the
+    # ES line: that line is a chunk containing "dB", and it is the first one, so every case in
+    # the battery died with `could not convert string to float: 'RSC3'` - a gate that fails by
+    # parsing, which is the worst kind of red because it argues with itself instead of the codec.
+    hit = re.search(r"ES\s+(-?[\d.]+)\s*dB", out)
+    if hit is None:
+        raise RuntimeError("encoder printed no 'ES n dB'; its output format moved")
+    enc_es = float(hit.group(1))
+    # The measured rate, from the line that STARTS with it. Matching on the phrase alone is what
+    # broke: the encoder now also prints "budget N b/f  set for 10 kbit/s per channel" first, so
+    # the phrase match returned that line and this parsed float("budget").
+    rate = re.search(r"^\s*([\d.]+)\s+kbit/s per channel", out, re.M)
+    enc_kbps = float(rate.group(1)) if rate else 0.0
     run(os.path.join(".", "rsc3_decode.py"), tmp, "-o", wav)
     x, sr = read_wav(os.path.join(LAB, src))
     y, _ = read_wav(wav)
@@ -79,7 +92,10 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     import rsc3_encode as enc
     import rsc3_decode as dec
     import rsc3_stream as st
-    budget = int([t for t in out.splitlines() if "budget" in t][0].split("budget")[1].split()[0])
+    got = re.search(r"budget\s+(\d+)\s+b/f", out)
+    if got is None:
+        raise RuntimeError("encoder printed no 'budget n b/f'; its output format moved")
+    budget = int(got.group(1))
     # Whether this file carries the noise fill comes off the header, not off a guess. That is
     # the whole point of the flag: a decoder with no encoder beside it can tell, and a test
     # that assumed it would be testing a decoder that only works when someone tells it.
@@ -97,6 +113,17 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
         cap = int(extra[extra.index("--pvq-cap") + 1])
     n_samp = x.shape[0]
     width = hdr["width"]
+    # Both modules keep the band width in a module global that their `main()` sets, and importing
+    # them does not run `main()`. So from the day the encoder started picking 32- and 64-bin bands
+    # per file, this gate was round-tripping 16-bin bands against a file that said something else:
+    # the mid/side mask came out (353, 32) where the encoder wanted (353, 128), and the no-ms case
+    # walked off the end of a 32-band row. The header is the only honest source of the geometry, so
+    # take it from there and hand it to the modules the same way the CLI does.
+    enc.WIDTH = dec.WIDTH = width
+    r3.BAND_WIDTH = width
+    # Likewise the shape word's span: header bits, not the module's default. A test that left it at
+    # the default read a wide word with the narrow codebook, which is a desync, not a round trip.
+    sblock = st.shape_block(flags)
     nch_x = x.shape[1]
     As = [r3.amplitude(r3.analyse(x[:, c], n2)[0], n2) for c in range(nch_x)]
     ms = bool(flags & st.MS_FLAG)
@@ -115,14 +142,14 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     got_mask = None
     for c in range(nch_x):
         p, rc = enc.encode_channel(As[c], sr, budget, psycho=True, fill=fill, mode=mode,
-                                   shape=shape, pvq=pvq, pvq_cap=cap,
+                                   shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
                                    ms=(mask if ms and c == 0 else None))
         if ms and c == 0:
             X, got_mask = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill,
-                                             shape=shape, sr=sr, pvq=pvq, ms=True)
+                                             shape=shape, sr=sr, pvq=pvq, ms=True, sblock=sblock)
         else:
             X = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill, shape=shape,
-                                   sr=sr, pvq=pvq)
+                                   sr=sr, pvq=pvq, sblock=sblock)
         recons.append(rc)
         decs.append(X)
     if mask is not None and got_mask is not None:
@@ -210,15 +237,25 @@ try:
 except Exception as e:
     FAILS.append(f"cam15.wav@10 loudfill: {e}")
     print(f"  cam15.wav  target 10 loudfill   *** {str(e)[:200]}")
-# The shape field is a new bit map with a header flag of its own, and its decode path runs
-# through read_shape, which nothing else touches. It gets a round trip at the rate where the
-# layer is a real share of the frame, on both reference tracks.
+# The shape field is a bit map with a header flag of its own, and its decode path runs through
+# read_shape, which nothing else touches. It ships ON by default now, which is why the case that
+# used to test it stopped being evidence: `--fill-shape` printed the same budget and the same ES as
+# the plain case, because it was asking for what auto already does. One arm was being measured twice
+# and the other was not being measured at all, so this asks for the flag CLEAR - the shape decode
+# path a default file never walks, and the one an older file carries. Same for the fill itself: a
+# file with FILL_FLAG clear writes no fill words, which is a different frame grammar, not a quieter
+# version of the same one.
 for src, br in (("cam15.wav", 10), ("ij15.wav", 10)):
     try:
-        one(src, br, extra=("--fill-shape",), tag="-shape")
+        one(src, br, extra=("--no-fill-shape",), tag="-noshape")
     except Exception as e:
-        FAILS.append(f"{src}@{br} shape: {e}")
-        print(f"  {src}  target {br} shape   *** {str(e)[:200]}")
+        FAILS.append(f"{src}@{br} noshape: {e}")
+        print(f"  {src}  target {br} noshape   *** {str(e)[:200]}")
+try:
+    one("cam15.wav", 10, extra=("--no-fill",), tag="-nofill")
+except Exception as e:
+    FAILS.append(f"cam15.wav@10 nofill: {e}")
+    print(f"  cam15.wav  target 10 nofill   *** {str(e)[:200]}")
 # The flag-clear path has to keep reconstructing with no mask in the payload. Default
 # stereo encodes set the flag, so this one asks for the old channels explicitly.
 try:
@@ -226,6 +263,17 @@ try:
 except Exception as e:
     FAILS.append(f"cam15.wav@128 noms: {e}")
     print(f"  cam15.wav  target 128 noms   *** {str(e)[:200]}")
+# Both the band width and the shape word's span became per-file geometry in the header, and every
+# case above only ever exercises whatever auto() happened to pick for these two rates. A width
+# read from the header with the wrong codebook desyncs the frame, so each of the documented A/B
+# settings - the pre-64-bin 16-bin band and the pre-wide 2-band shape word - gets its own trip
+# through the two CLIs, because those are the files someone will actually compare by ear.
+for extra, tag in ((("--band-width", "16"), "-w16"), (("--shape-block", "2"), "-blk2")):
+    try:
+        one("cam15.wav", 10, extra=extra, tag=tag)
+    except Exception as e:
+        FAILS.append(f"cam15.wav@10 {tag}: {e}")
+        print(f"  cam15.wav  target 10 {tag}   *** {str(e)[:200]}")
 
 for f in os.listdir(HERE):
     if f.startswith("_rt_"):

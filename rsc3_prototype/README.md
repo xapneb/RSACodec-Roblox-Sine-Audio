@@ -23,7 +23,22 @@ audible_sweep.py        quality vs budget, scored in audible-error units
 hf_audit.py             bits / signal / error / audible-error per frequency band
 fill_experiment.py      noise-fill, priced per run of dead bands, at equal bitrate
 vector_hits.py          sparse high-frequency layer, priced combinatorially, at equal bitrate
+fill_audit.py           is the fill under the mask? three arms, one allocation, one answer
+hf_birds.py             isolated decoded bins per frame, decoded against source
+psy_audit.py            what the mask model says, against what a blind one says
+transient_audit.py      the failure mode a stationary mask cannot see
+_cap_local.py           which of the two fill fields put a bin over its own ceiling, and why
+_fill_verify.py         four fill arms through both CLIs: rate, ES, legality, energy per region
+_shape_aud.py           the same four arms scored by every ruler, with a loudness control
+_shape_rate.py          what the shape field costs, counted by walking the shipped reader
+_listen_fill.py         cuts the A/B clips the listening decision still needs
 ```
+
+Two of these auditors shipped with the same 60 dB unit error and both are marked where they are
+discussed below: an auditor that computes a masking threshold from raw `analyse()` coefficients is
+asking a dBFS question in a domain `4/N` too hot, which makes illegal arms look clean rather than the
+other way round. `amplitude()` is now called in both. If you add an auditor, take `A` from
+`r3.amplitude(r3.analyse(...)[0], N2)` or your thresholds mean nothing.
 
 Run anything from this folder: `python ab_codec.py ..\\rsc2_testing_lab\\ij.wav`
 (paths resolve relative to the repo, so the scripts work wherever they're checked out).
@@ -39,19 +54,25 @@ comparison this repo is allowed to publish.
 | | |
 |---|---|
 | Transform | analysis and synthesis exact to ~1e-15 (`transform_check.py`), fold-validated against the ISO kernel, one complex FFT per block, so it is portable to Luau |
-| Scalefactor grid | 128 uniform bands of 16 bins, spanning 0-24 kHz with nothing cut off |
+| Scalefactor grid | uniform bands spanning 0-24 kHz with nothing cut off. The width is per file and lives in the header: `--band-width auto` picks **64 bins** up to 853 b/f and **32 bins** above it, so at the 4096-sample block these fixtures encode at, a 10 kbit/s file gets 32 bands and a 128 kbit/s file gets 64. A 10 kbit/s file and a 128 kbit/s file of the same clip do not share a grid |
 | Rate, low end | down to 1.2 kbit/s/ch, and there the container is the rate: at 16 b/f (5.5 kbit/s) 37% of the file is scale, counts and fill, and only 63% is mantissas |
 | Rate, working region | 10.4 kbit/s/ch at 40 b/f, 15.0 at 64, 25.1 at 128 |
 | Field cost | b/f at budgets 1 / 16 / 40 / 192: scale 6 / 14 / 21 / 59, counts 13 / 52 / 86 / 159, mantissas 21 / 149 / 304 / 1174, fill 12 / 22 / 32 / 60 |
 | Quality | 4.9-10.3 dB gain-fitted ES across that range, measured on the decoded file |
 
-Two of those rows price the bit map that ships on by default. The opt-in shape field adds 22-28 b/f
-at these rates and is priced in its own section under "What is settled"; it is not in any number
-above.
+The shape field is **in** the default bit map now (`--fill` turns it on: `args.fill_shape` defaults to
+`args.fill`), so every table in this section is the shaped arm, not the flat one - which is the
+opposite of what this paragraph used to promise. What the field costs is measured in its own section
+under "What is settled": **42.4 b/f on `cam15` and 44.3 b/f on `ij15` at 10 kbit/s, which is 9.6% and
+10.3% of the bits channel 0 spends in a frame**, and 3.7 / 18.0 b/f (0.1% / 0.3%) at 128 kbit/s.
 
-Every table on this page prices the **default bit map**: mask-safe flat fill, no shape field. The
-shaped arm above 14 kHz is priced in its own section under "What is settled", so nothing here
-includes bits that are only there if `--fill-shape` was asked for.
+⚠️ **Which of these numbers are still true is a live question, and it is written down rather than
+buried.** The grid row above and the shape prices above are measured against the code in this
+checkout. The rate/quality rows and the RSC2 comparison below it are not: `git blame -L` on those lines
+shows the grid row untouched since `0aa74c6` and the RSC2 delta last moving in `99ed71f`, and both
+predate `86343ec` (the 64-bin band), mid/side, and shape-on-by-default. Treat "+1.70 / +2.94 dB" and
+"4.9-10.3 dB" as *last measured before the bit map changed*, and re-run `rate_curve.py` plus
+`_rsc2_curve.py` before repeating them anywhere.
 
 Measured against shipping RSC2 (gain-fitted ES, both from files, `mp` = RSC2's partial cap):
 
@@ -114,6 +135,37 @@ The codec's quality is decided by three numbers and one window:
    a loud attack would have hidden a short one. The gain fit is the same least-squares
    correction as ES, refused when the correlation is under 0.5 so an uncorrelated fill
    is not scaled down into a hole.
+
+   **And it cannot arbitrate the noise fill, which the self-test above makes it look like it
+   can.** The self-test's winning case is a fill that *restores* a spectrum the reference has. The fill
+   decisions this codec actually makes put energy where the reference has none, so the arms were run
+   through the CLIs with the loudness control added (`_shape_aud.py`, 10 kbit/s, stereo; the
+   `filled bins over their own mask` column is graded in the mid domain, which is what the file
+   actually codes):
+
+   | arm | EAR | miss | over | fitted ES | filled bins over their own mask |
+   |-----|----:|-----:|-----:|----------:|--------------------------------:|
+   | `cam15` no fill | 16.25 | 16.00 | 0.25 | 4.86 | nothing is filled |
+   | `cam15` flat word | 14.74 | 14.49 | 0.25 | 4.78 | 0 / 384,576 |
+   | `cam15` shaped - ships | 9.26 | 9.04 | 0.22 | 4.21 | **72,473 / 420,928** |
+   | `cam15` mean - rejected | **5.42** | 4.77 | 0.65 | 3.88 | **382,788 / 612,288** |
+   | `ij15` no fill | 14.83 | 14.63 | 0.20 | 8.92 | nothing is filled |
+   | `ij15` flat word | 13.85 | 13.65 | 0.20 | 8.73 | 0 / 318,336 |
+   | `ij15` shaped - ships | 7.82 | 7.57 | 0.24 | 7.85 | **60,203 / 403,392** |
+   | `ij15` mean - rejected | **5.36** | 4.64 | 0.72 | 7.65 | **355,984 / 651,840** |
+
+   Same denominator in every row: the bins the file's fill fields actually play, against the threshold
+   of the bin they land in, graded in the mid domain the payload codes. The per-field split - which of
+   the two fields put a bin there - is the table in the next section.
+
+   EAR's order is `mean < shaped < flat < none` on both tracks, which is the ranking by *how much
+   energy arrives in the empty bands*, and it is the same order fitted ES gives. The arm EAR likes
+   best is the one the mask audit finds above the ceiling on eight of ten bins it touches, and EAR
+   beats the shipped arm by 3.8 dB on a codec that pays 42 b/f for the arm EAR ranks third. Its
+   `over` column, the one column that could have told these apart, moves 0.25 → 0.65 across a 60 dB
+   change in legality. So "the ears decide the fill" is not available from this ruler, and the number
+   that does decide it is the mask audit - which is not an auditory model at all, and which the next
+   section says the shipped arm does not pass.
 4. **The spectrogram, and your ears.** Both have beaten the metrics four separate times,
    which makes them a required stage, not a formality.
 
@@ -138,8 +190,10 @@ trick that costs side info is charged **inside** the budget or the comparison do
   is fully zeroed the decoder knows it (`b == 0`), so the only thing left to transmit is how
   loud the replacement is. One level word and one slope per contiguous run of dead bands costs
   8 bits, and at 10 kbit/s it turns a band that decoded to *literal silence* into a floor under
-  the noise: on `cam15` the 14-20 kHz group goes from nothing measurable at all to -73 dBFS,
-  and 10-14 kHz from -68 to -64.
+  the noise. Measured off the decoded file, left channel, band energies in dBFS (`_fill_verify.py`,
+  10 kbit/s): `cam15` 14-18 kHz goes from nothing measurable at all to -88.9 dBFS and 18-24 kHz to
+  -99.4, against the original's own -49.5 and -55.5 in those regions. That is a floor, not a
+  reconstruction, and the next two bullets are about how far short of the original "legal" leaves you.
 
   **The noise is a pure function of `(frame, band)`** - mulberry32 over two integers, normalised
   per band by a value both sides compute. No generator state, no sequence, no dependence on the
@@ -150,29 +204,34 @@ trick that costs side info is charged **inside** the budget or the comparison do
   mean energy, and ES said it cost 1.2 dB - which told us nothing, because error power always
   prefers silence to matched noise, so that metric is structurally against the fill and cannot
   answer whether the noise is audible. The ruler that can is the original's own masking
-  threshold per bin, and against it the mean came out badly: **24% of the bands the fill touched
-  were above their own mask, the worst by 45 dB.** That is not a tuning miss, it is geometry -
-  a run's mean is set by its loudest member, and a band quiet enough to need zero bits is
-  exactly the kind of band that hides nothing.
+  threshold per bin, and against it the mean comes out far worse than this file ever reported:
+  **382,788 of the 612,288 bins the mean arm fills sit above the threshold of the bin they land in,
+  the worst by +83.8 dB** (`_fill_verify.py`, `cam15` at 10 kbit/s, graded in the mid domain the
+  payload codes). The figure this file used to carry was 24% and +45 dB, measured on an earlier
+  geometry at a different rate; the direction was right and the size was not.
+  That is not a tuning miss, it is geometry: a run's mean is set by its loudest member, and a band
+  quiet enough to need zero bits is exactly the kind of band that hides nothing.
 
   The shipped rule is a max-min: the largest level that stays under the mask at *every* bin of
   the run, plus a 2-bit slope so a run can follow its mask's own fall instead of being pinned by
   its highest bin. Levels round down, never to nearest, so quantisation cannot make the decoder's
-  floor illegal. Measured through the real files, on the decoder's own samples:
+  floor illegal. Measured through the real files, on the decoder's own samples, gain-fitted ES:
 
-  | arm | ES @10 kbit/s, cam/ij | filled bins over mask, cam15 @10 | worst dB over |
-  |-----|--------------------:|---------------------------------:|--------------:|
-  | no fill    | 5.04 / 9.17 |             0 of 0      |      0.0 |
-  | mask-safe  | 4.72 / 8.61 |          0 of 35,254  |      0.0 |
-  | mean level | 3.80 / 7.94 |    11,099 of 39,348  |     44.7 |
+  | arm | ES @10 kbit/s, cam15 / ij15 | filled bins over mask, cam15 | worst dB over |
+  |-----|----------------------------:|--------------------------------:|--------------:|
+  | no fill | 4.86 / 8.92 | nothing is filled | 0.0 |
+  | mask-safe, ships | 4.78 / 8.73 | 0 of 384,576 | 0.0 |
+  | mean level | 3.88 / 7.65 | 382,788 of 612,288 | +83.8 |
 
-  The price of shipping the safe arm is 0.3-0.6 dB of gain-fitted ES and about 5% of rate; the
-  two extra fields per run are charged inside the estimator that picks the budget, so a rate
-  search can no longer win bits it does not pay for. `--no-fill` reproduces the previous bit map
-  byte for byte, and the header carries a flag so a decoder is *told* which format it is reading
-  rather than inferring it. The mean-level arm survives as `--fill-mode mean`: it is louder and
-  airier, it is what the old experiments sounded like, and it is measurably audible, so it is an
-  option and not the format.
+  The price of shipping the safe arm, measured at a matched rate where the bits have to come out of
+  the mantissas: the fill field takes **3.8% of `cam15`'s and 4.0% of `ij15`'s frame at 10 kbit/s**
+  (`fill_audit.py`, one channel, which is the only place this is a rate at all - at a fixed
+  `--bitrate` both arms print 10.00 kbit/s because the search re-spends the difference), and it costs
+  **0.08 dB on `cam15` and 0.19 dB on `ij15`** of gain-fitted ES (`fill_experiment`'s successor
+  numbers above). `--no-fill` reproduces the previous bit map byte for byte, and the header carries a
+  flag so a decoder is *told* which format it is reading rather than inferring it. The mean-level arm
+  survives as `--fill-mode mean`: it is louder and airier, it is what the old experiments sounded
+  like, and it is measurably audible, so it is an option and not the format.
 
   **What this does not prove:** the audit uses a stationary spectral mask. It says the fill is
   under the mask, and it says nothing about what happens across a transient, where a noise floor
@@ -184,111 +243,202 @@ trick that costs side info is charged **inside** the budget or the comparison do
   the flat mask-levelled word is not what ships on its own: most of the dead bands a listener hears
   were being filled by the shape word, whose level was the band's *own energy* with no ceiling at
   all, on the theory that a dead band's energy is what the frame is already masking.
-  `fill_audit.py` asks the file, on `moz.wav` at 24 kbit/s, one channel:
+  `fill_audit.py` asks the file. The table this section used to carry was measured on `moz.wav` at
+  24 kbit/s, and `moz.wav` is not in this checkout, so it could not be re-measured when the audit
+  itself turned out to be broken. What the audit says now, on the fixtures that are here, same
+  command, one channel, 32-bin bands:
 
-  | arm | dead bands that get noise | filled bins over their own mask | worst over |
-  |-----|--------------------------:|--------------------------------:|-----------:|
-  | flat word only, `--no-fill-shape` | 3.7% | 0 | 0 dB |
-  | shape field, uncapped - what shipped | 54.4% | **35.9%** | **+40.0 dB** |
-  | shape field, capped - what ships | 8.0% | 0 | 0 dB |
-  | capped, with a 8 dB allowance | 15.0% | 5.4% | +7.6 dB |
-  | capped, with a 14 dB allowance | 32.5% | 15.7% | +13.3 dB |
+  | arm | dead bands that get noise | filled bins over their own mask | worst over | level gap vs source |
+  |-----|--------------------------:|--------------------------------:|-----------:|--------------------:|
+  | `cam15` 24 k: flat word only | 46.1% | 0 | 0 dB | +26.5 dB |
+  | `cam15` 24 k: shaped - ships | 49.1% | **11.7%** | **+16.6 dB** | +22.6 dB |
+  | `cam15` 24 k: mean - rejected | 90.1% | 90.7% | +78.1 dB | +1.6 dB |
+  | `ij15` 24 k: flat word only | 59.3% | 0 | 0 dB | +15.8 dB |
+  | `ij15` 24 k: shaped - ships | 64.5% | **9.6%** | **+19.7 dB** | +7.6 dB |
+  | `ij15` 24 k: mean - rejected | 98.6% | 68.7% | +65.2 dB | +11.2 dB |
 
-  The middle row is the number to be worried about, because 35% of filled bins above the mask and
-  the worst of them by 40 dB is the same shape of failure that retired the `mean` arm above. It was
-  not a tuning miss either: the shape field simply never asked for the mask, while the run law had
-  been asking for it all along. `shape_level_cap` now buys the dead bands the same ceiling and
-  leaves the live ones at their own energy, which matters because `shape_window` measures the
-  frame's loudness off the same array it paints from - ceiling everything pulls the frame peak
-  down with it, and then talks itself out of filling anything at all.
+  **The instrument was wrong before this table, and it was wrong in the flattering direction.**
+  `fill_audit.py` computed its masking thresholds straight from `analyse()`. `analyse` returns
+  coefficients on the raw transform scale and `amplitude()` rescales them by `4/N`, which is exactly
+  60.2 dB, and `allocate` says in its own docstring that it takes amplitude-domain coefficients - so
+  the encoder's ceiling sits 60.2 dB below the one the audit was grading against. Fill words live in
+  the −120…0 dBFS range, so an overshoot under 60 dB could not register at all: the flat and capped
+  arms printed "0 bins over, worst +0.0 dB", while the `mean` arm, whose overshoot runs past 60 dB,
+  still showed. Every "0 over / 0 dB" this file ever published about the capped shape arm was that
+  handicap, including the `moz.wav` row that read as proof the cap works. The fix is one line
+  (`A = r3.amplitude(r3.analyse(x, N2)[0], N2)`), and the *hole* column moved by the same 60.2 dB,
+  +91.8 becoming +26.5 - which is how you can tell both columns were wrong together.
 
-  **The last two rows were tried, and they are not in the codec.** Filling to
+  The middle rows are the finding that survives the fix, and it is not the one the old table
+  advertised. The ceiling holds for the flat run word: 0 bins over, both tracks, every rate measured
+  here. It does not hold for the shape field. `_cap_local.py` reads the shipped file's own words and
+  attributes each filled bin to the field that wrote it. Same 72,473 overshooting bins as the table
+  above, this time with each field's own bins underneath them instead of every filled bin:
+
+  | file / rate | field | bins it filled | over the mask | worst | shape-lit bands over their own ceiling |
+  |---|---|---:|---:|---:|---:|
+  | `cam15` 10 k | flat run word | 146,624 | 0 | 0.0 dB | - |
+  | `cam15` 10 k | shape word | 274,304 | **72,473 (26.4%)** | **+20.1 dB** | **50.9%** |
+  | `ij15` 10 k | flat run word | 107,904 | 0 | 0.0 dB | - |
+  | `ij15` 10 k | shape word | 295,488 | **60,203 (20.4%)** | **+20.5 dB** | **40.9%** |
+  | `cam15` 128 k | shape word | 7,040 | 23 (0.33%) | +1.1 dB | 0.5% |
+  | `ij15` 128 k | shape word | 34,336 | 40 (0.12%) | +3.9 dB | 0.2% |
+
+  It is the block, not a broken ceiling, and the probe says that with a remainder instead of an
+  assertion. `shape_level_cap` caps each band's level; `block_shape` then writes one code per block of
+  `sblock` bands at the **power mean** of those capped levels. A quiet band that happens to share a
+  block with a louder neighbour plays at the block's level, which is over *its own* ceiling by up to
+  the block's internal spread plus half a word of rounding. For every overshoot in the table,
+  `excess − (within-block ceiling spread + half a word)` is **≤ 0.0 dB in every case, nothing left
+  over**: median within-block spread 5.6 / 4.5 dB, p90 15.3 / 14.1 dB on the two tracks. At
+  128 kbit/s the spread collapses (median 0.0 dB, because almost nothing is dead) and the violation
+  goes with it, so this is a low-rate property of a 4-band word.
+
+  Which means the sentence "each dead band is filled at its own mask ceiling" is true of the level
+  *before* grouping and false of the level the decoder plays. That is the honest version of what
+  ships, and it is a trade rather than a defect report: the same field that pays 42 b/f to close
+  4-15 dB of the level gap also lifts a fifth to a quarter of the bins it touches over their ceiling,
+  where the flat word lifts none of them.
+
+  **What is not decided:** whether to clamp each band back to its own ceiling after the block mean
+  (that changes the sound, so it needs a header flag, by this repo's own rule that a different bit map
+  is a new codec), or to narrow the word at low rate and pay more of it. Both are measurable with
+  `_cap_local.py` sitting next to `perf_check.py`. What is not an option is the old sentence.
+
+  **An allowance was tried, and it is not in the codec.** Filling to
   `min(its own energy, its quietest bin's threshold + allowance)` was worth measuring, because the
-  bound is arithmetic rather than a calibration: no bin anywhere in the file can then sit more
-  than `allowance` dB over the mask that was supposed to hide it, whatever the material does. The
-  sweep is what that buys and what it costs, so the decision is a known one instead of something
-  to rediscover: 8 dB doubles coverage for 5.4% of filled bins sitting at most 7.6 dB over, and
-  the codec ships the strict 0. Why it needs an allowance at all is worth keeping too: a 32-bin
-  band is 375 Hz of spectrum, and the strict rule lets one least-masked bin inside that band set
-  the floor for the other thirty-one. At 16-bin geometry that was half as blunt, which is the part
-  of the band-width change nobody re-checked against the filler.
+  bound is arithmetic rather than a calibration: no bin anywhere in the file can then sit more than
+  `allowance` dB over the mask that was supposed to hide it, whatever the material does. The sweep
+  that priced it ran on `moz.wav` - 8 dB doubled coverage for 5.4% of filled bins at most 7.6 dB over
+  - and the codec ships the strict 0. Those two figures are quoted from the era of that experiment,
+  not measured here: the allowance branch is not in this tree and `moz.wav` is not either, so treat
+  them as history rather than as a number to repeat. Why an allowance was wanted is still true and
+  still checkable: a 64-bin band is 750 Hz of spectrum at 48 kHz, and the strict rule lets one
+  least-masked bin inside that band set the floor for the other sixty-three. That bluntness is a
+  property of the band width, and it is why `--band-width` is a thing a person may want to argue with.
 
-  Nothing about the grammar moved: same fields, same widths, no header flag, so a file encoded
-  before this decodes exactly as it did. `perf_manifest.json` was re-blessed because the *values*
-  of the shape words moved, and the payloads moved with them - 37,147 to 33,295 bytes at 8 kbit/s,
-  where the fill field is now delta-coded from quieter levels. `fill_audit.py` is the tool that
-  prints this table for any file and rate.
+  Nothing about the grammar moved when the ceiling went in: same fields, same widths, no new flag, so
+  a file encoded before it decodes exactly as it did. `perf_manifest.json` was re-blessed because the
+  *values* of the shape words moved and the payloads moved with them - 37,147 to 33,295 bytes at
+  8 kbit/s, where the fill field is now delta-coded from quieter levels. `fill_audit.py` prints the
+  first table for any file and rate; `_cap_local.py` prints the second, and is the one to run if the
+  block-mean question is ever picked back up.
 
-- **A shaped fill rides on top of the flat word, and it is on whenever `--fill` is on.** The flat
-  word has a
-  geometric problem, not a tuning one. A dead run on this material is routinely ~120 bands wide -
-  one frame of `cam15` has a single run spanning 1.2 to 23.9 kHz - and one level plus one *straight*
-  slope has to follow a mask curve that is not straight. `_ceiling_probe.py` measures the result by
-  running the shipped rule and comparing every dead band against its own ceiling, frames 20-70:
+- **A shaped fill rides on top of the flat word, and it is on whenever `--fill` is on.** The flat word
+  has a geometric problem, not a tuning one. A dead run on this material is routinely dozens of bands
+  wide, and one level plus one *straight* slope has to follow a mask curve that is not straight.
+  `_ceiling_probe.py` measures what that costs, on the geometry the encoder picks at this rate
+  (64-bin bands, 32 bands over 0-24 kHz), frames 20-70, only bands the flat word actually fills:
 
-  | dead region | bands | median dB under its own ceiling | share >10 dB under |
-  |-------------|------:|--------------------------------:|-------------------:|
-  | `cam15` 9-12 kHz | 160 | -17.0 | 81% |
-  | `cam15` 12-14 kHz | 110 | -26.7 | 85% |
-  | `cam15` 14-18 kHz | 210 | -21.4 | 60% |
-  | `cam15` 18-20 kHz | 110 | -6.4 | 38% |
-  | `cam15` 20-24 kHz | 210 | -10.6 | 53% |
+  | region | bands | median dB under its own ceiling | share >10 dB under |
+  |--------|------:|--------------------------------:|-------------------:|
+  | `cam15` 2-5 kHz | 20 | -1.6 | 25% |
+  | `cam15` 5-10 kHz | 18 | -18.5 | 83% |
+  | `cam15` 10-14 kHz | 18 | -6.5 | 39% |
+  | `cam15` 14-18 kHz | 15 | -4.8 | 20% |
+  | `cam15` 18-24 kHz | 24 | -26.3 | 88% |
+  | `ij15` 2-5 kHz | 35 | -30.4 | 77% |
+  | `ij15` 5-10 kHz | 42 | -23.3 | 86% |
+  | `ij15` 10-14 kHz | 42 | -33.3 | 93% |
+  | `ij15` 14-18 kHz | 35 | -20.9 | 66% |
+  | `ij15` 18-24 kHz | 56 | -9.1 | 46% |
 
-  On `ij15` it is worse, and worse in the direction that matters: -31 to -48 dB across 9-20 kHz,
-  with 99-100% of the bands more than 10 dB below what the decoder could legally play. One straight
-  slope, pinned wherever it can be legal, has to be wrong on both sides of the curve.
+  The shape of that table is the whole argument: the deficits are not a constant the slope can carry,
+  they are 2 to 33 dB depending on where in the spectrum you are, and the two tracks are worst in
+  opposite ends of it. One straight line, pinned wherever it can be legal, is wrong on both sides of
+  the curve. (This probe walks one channel and does not do the mid/side rotate, so read it as a close
+  reading of one channel rather than of the file.)
 
-  The shape field is that staircase: each block of 16 dead bands in the region gets its own level
-  word, so a run can follow a curve instead of a line. One flag bit per touched run, then a 6-bit
-  first-block code and Rice-coded differences; the region is *derived* from `sr`, `n2` and `width`
-  rather than transmitted, and a code of 0 means the flat word stands, so every word that shipped
-  keeps shipping and keeps being charged. Header flag bit 1 (`SHAPE_FLAG`) declares it, because a
-  different bit map is a new codec and not an optimization.
+  The shape field is that staircase: each block of dead treble in the region gets its own level word,
+  so a run follows a curve instead of a line. The default word spans `SHAPE_BLOCK_WIDE` = **4 bands**
+  (`--shape-block 2/4/8`, carried as header bits 5/6, because a file whose words span 16 bands and a
+  file whose words span 4 are not the same bit map); the region is every band whose centre is at or
+  above `SHAPE_F0` = **2 kHz**, derived from `sr`, `n2` and `width` rather than transmitted. One flag
+  bit per touched run, then the first block's 6-bit code and Rice-coded differences, and a code of 0
+  means the flat word stands, so every word the old format wrote is still writable and still charged.
+  Header flag bit 1 (`SHAPE_FLAG`) declares the field's existence.
 
-  Measured through files, `--fill-shape` at ~10 kbit/s, rates from the file and audio from the
-  decoded samples, mask column graded against the original's per-bin threshold by
-  `_fill_verify.py`:
+  Measured through the two CLIs at 10 kbit/s, stereo, mid/side on, shape on by default. Rates come
+  from the file; the columns after ES are how much energy the decoded channel plays in each region,
+  **relative to what the original plays in that same region**, so 0.0 dB means "as loud as the source
+  there" and `-3000` means the decoder outputs literally nothing (`_fill_verify.py`, which decodes the
+  file, un-mid/sides it, and reads the bands straight out of `reconstruct_bands`):
 
-  | track / arm | kbit/s | ES | bins over mask | 14-18 kHz | 18-24 kHz |
-  |-------------|-------:|----:|---------------:|----------:|----------:|
-  | `cam15` flat | 9.78 | 4.72 | 0 / 35,254 | -72.0 | -77.4 |
-  | `cam15` shaped | 9.73 | 4.57 | 0 / 35,524 | **-55.0** | **-60.8** |
-  | `ij15` flat | 9.79 | 8.61 | 0 / 40,329 | -105.9 | -113.0 |
-  | `ij15` shaped | 9.79 | 8.41 | 0 / 41,015 | **-77.5** | **-87.2** |
+  | track | arm | kbit/s | fitted ES | 2-5 k | 5-10 k | 10-14 k | 14-18 k | 18-24 k |
+  |-------|-----|-------:|----------:|------:|-------:|--------:|--------:|--------:|
+  | `cam15` | no fill | 10.26 | 4.86 | -5.3 | -12.9 | -25.9 | nothing | nothing |
+  | `cam15` | flat word | 10.32 | 4.78 | -5.1 | -12.2 | -29.2 | -39.4 | -43.9 |
+  | `cam15` | **shaped (ships)** | 10.32 | 4.21 | -4.2 | -5.5 | **-7.3** | **-14.5** | **-18.5** |
+  | `cam15` | mean (rejected) | 10.37 | 3.88 | -3.9 | -5.1 | -5.7 | -4.0 | +4.6 |
+  | `ij15` | no fill | 10.22 | 8.92 | -3.5 | -7.4 | -19.6 | nothing | nothing |
+  | `ij15` | flat word | 10.22 | 8.73 | -3.5 | -6.3 | -13.8 | -39.1 | -50.4 |
+  | `ij15` | **shaped (ships)** | 10.11 | 7.85 | -2.8 | -2.4 | **-2.2** | **-3.9** | **-9.7** |
+  | `ij15` | mean (rejected) | 10.07 | 7.65 | -2.6 | -2.2 | -2.0 | -2.6 | +4.3 |
 
-  So it buys 16-17 dB on `cam15` and 26-28 dB on `ij15` in the same file size, and not one bin in
-  35,524 / 41,015 ends up above the mask - which is the burden of proof a noise floor has to carry
-  before any of the other numbers mean anything. It costs 21.8 b/f on `cam15` and 27.5 b/f on
-  `ij15` (about 0.5 kbit/s per channel), and it is not an occasional extra: `cam15` lit at least
-  one block in 291 of its 353 frames, `ij15` in 349, and no frame paid nothing at all
-  (`_shape_rate.py`, which walks the same `shape_field` call the writer is handed). The estimator
-  charges it, which is what makes the rate honest: the probe said 9.92 against 9.72 measured, the
-  same -2% bias the flat field carries, and field accounting versus the file is 3 bits. It is not
-  only a low-rate trick: at 128 kbit/s it still lands 0 bins over mask, buys +6.2 dB in 18-24 kHz on
-  `cam15` and +17.3 dB on `ij15`, for 0.2-0.7% of rate.
+  Read the last three columns as the thing the field exists to do: the flat word leaves `cam15`
+  29-44 dB of hole above 10 kHz and `ij15` 14-50 dB, and the shaped word closes that to 7-19 dB and
+  2-10 dB respectively, in the same file size. Read the ES column as the warning: the same move *lowers*
+  the fitted score by 0.57 and 0.88 dB, because putting anything where the original had near-nothing
+  costs error under a ruler that scores power difference and structurally prefers silence.
 
-  **What the rulers say is that neither of them decides this.** At 10 kbit/s, gain-fitted ES goes
-  *down* by 0.15-0.2 dB, which is exactly what putting noise where there was silence does to a
-  metric that structurally prefers silence - the same trap the mean-level fill fell into, and the
-  reason it is not evidence. The audible ledger is flat too, and this time through the files:
-  -45.2 dB with the flat word and -45.1 dB shaped on `cam15`, -59.0 against -58.7 on `ij15`, with
-  the share of error power that clears the mask the same to a tenth of a percent (54.0% / 53.9%).
-  The reason is geometric: on this material that ledger is dominated by 0-10 kHz and the shape field
-  is not permitted to touch anything below 14 kHz. An ES that cannot move, in a region the audible
-  ledger never reports on, is a decision for the ears:
-  `listening/cam15_shape_{flat,blk16,bins}.wav` is that A/B, and until someone has listened it this
-  is an option with measured prices, not a win. (`_shape_aud.py` produces both columns by running
-  the two CLIs, and scores both arms against the original's mask so neither is graded on its own
-  curve.)
+  **Filling to the source's own level is not the target, and the `mean` arm is why.** That arm lands
+  within 2-6 dB of the source everywhere and even comes out +4.6 dB hot in 18-24 kHz - and it is the
+  arm the mask audit throws out: 382,788 of the 612,288 bins it fills sit above their own threshold, the
+  worst by +83.8 dB, on `cam15`. The reason "match the source's energy" is not the law is that the
+  source's energy in those bands is *under its own masking threshold* in the original, where the
+  original's own tonal content hides it. A synthesised noise floor in the same place has nothing
+  hiding it. That is the entire difference between `shape` and `mean`, and it is a legality difference,
+  not a loudness one.
+
+  What it costs, counted by walking the shipped reader over the shipped file (`_shape_rate.py`, which
+  reads the geometry out of the header because the geometry is per file and an earlier version of this
+  probe that assumed one priced a file nobody encodes with):
+
+  | track | rate | band width | shape field | share of ch0's frame | p50 | p90 | max | cheapest frame |
+  |-------|-----:|-----------|------------:|---------------------:|----:|----:|----:|---------------:|
+  | `cam15` | 10.32 kbit/s/ch | 64 bins, 32 bands | **42.4 b/f** | **9.6%** of 440 b/f | 48 | 55 | 62 | 1 bit |
+  | `ij15` | 10.11 kbit/s/ch | 64 bins, 32 bands | **44.3 b/f** | **10.3%** of 428 b/f | 48 | 54 | 64 | 1 bit |
+  | `cam15` | 132.38 kbit/s/ch | 32 bins, 64 bands | 3.7 b/f | 0.1% of 5713 b/f | 1 | 8 | 44 | 1 bit |
+  | `ij15` | 127.53 kbit/s/ch | 32 bins, 64 bands | 18.0 b/f | 0.3% of 5521 b/f | 8 | 57 | 135 | 1 bit |
+
+  No frame pays nothing, on either track or rate: the flag bit is spent as soon as a run in the region
+  is touched, and `cam15` has 12.1 lit bands per frame at 10 kbit/s. At that rate this is not a
+  rounding error, it is a tenth of the channel's bits. The number this file used to carry - 21.8 b/f on
+  `cam15`, 27.5 on `ij15` - was measured under a different geometry in both directions at once: the
+  region was the bands above 14 kHz, which at the 16-bin width of the time is 53 bands, and one word
+  covered 16 of them; the shipped region is the bands above 2 kHz, which at 64 bins is 29 bands, and one
+  word covers 4. Fewer bands to talk about, 7.2 words across a full run instead of 3.3, and a mask
+  ceiling between the two that did not exist when the old number was taken. What each of those
+  contributes has not been separated, so the honest statement is that the field costs about twice what
+  this file said it cost, measured on files the current encoder writes, and the old figure is retired
+  rather than corrected.
+
+  **What the three rulers vote.** Fitted ES votes against it: -0.57 dB on `cam15` and -0.88 dB on
+  `ij15`, in the direction that rewards silence. The audible ledger barely moves and cannot see the
+  region it is being asked about:
+  -44.2 dB with the flat word against -43.5 dB shaped on `cam15`, -59.1 against -57.8 on `ij15`, with
+  the share of error power clearing the mask going 61.4% → 63.9% and 44.8% → 48.4%, and the ledger
+  sitting at -44 / -59 dB overall because it is dominated by 0-10 kHz. EAR votes for it, by 5.5 and 6.0
+  dB - and the control arm in the "Rulers" section puts EAR's ranking on the same axis as loudness, so
+  that vote is not evidence either. Which leaves the mask audit, the only one of the four that gives a
+  qualified answer: it fills a hole nothing else reaches, and it does so 20-26% of the time over the
+  ceiling the flat word never crosses.
+
+  So this is a shipped default with a measured price and a measured violation, and the ear-decision is
+  still open. `listening/cam15_shape_{flat,blk16,bins}.wav` describes the retired geometry - a 14 kHz
+  region with 16-band words - and `_listen_shape.py` is marked RETIRED for that reason.
+  `_listen_fill.py` cuts the same A/B through the two CLIs on the geometry that ships, four arms
+  (`off`, `flat`, `shape`, `loud`), and the wav a listener plays is the wav the tables above read. It
+  has been run; nobody has listened yet. Until someone does, "on by default" is a decision this repo
+  made on the strength of the level table above and not of listening.
 
   Shape and the sparse hits layer buy different currencies and do not rank against each other. The
   hits arm bought the *positions* of sines that really are above the mask, and on `cam15` that was
-  cheap for what it is: 14.6 b/f for 25 dB of 14-18 kHz content. It is also per-frame material -
-  `ij15` offers 0.1 hits per frame above 14 kHz, because there is nothing there to place - and its
-  `m=1` row decodes 3 dB hot of the source because every hit is given the same magnitude. Shape
-  needs no content to exist, so it works on both tracks, and its levels are floored under each
-  band's own mask by construction, which a single-magnitude hit layer is not. Neither is a
-  substitute: a floor is not a position, and positions are not a floor.
+  cheap for what it is: 14.6 b/f for 25 dB of treble content. It is also per-frame material - `ij15`
+  barely offers any hits at all, because there is nothing there to place - and its `m=1` row decodes
+  3 dB hot of the source because every hit is given the same magnitude. Shape needs no content to
+  exist, so it works on both tracks. Neither is a substitute: a floor is not a position, and positions
+  are not a floor.
 
 ## Speed
 
@@ -396,11 +546,33 @@ because an allocation that changes is a different codec and not a faster one:
   headroom is. Whether a different lever - the band's own `b` quantum, or a finer scalefactor
   grid, which is the other half of the algebra this file replaced - is where the real headroom
   sits is still unmeasured.
-- **The shape field has no gate.** It is written in nearly every frame that has a dead run, and its
-  per-frame cost is tightly clustered rather than heavy-tailed: mean 21.8 b/f, p50 26, p90 29, max 31
-  on `cam15` (`_shape_rate.py`), so there is no population of cheap frames to skip. That is why it is
-  an option and not the format - it buys density with a standing charge, not with an occasional one.
-  The thing to try against it is the cheapest option and needs no new decoding logic, because a
-  skipped field already decodes to the flat word: one bit per frame saying this frame's region is not
-  worth shaping. Whether that bit ever pays for itself is unmeasured, so it is not claimed.
+- **The shape field's price is now measured, and it is not small at the rate this codec exists to
+  work at.** It is written in nearly every frame that touches a dead run in the region, and its
+  per-frame cost is tight rather than heavy-tailed - mean 42.4 b/f, p50 48, p90 55, max 62 on `cam15`
+  at 10 kbit/s, cheapest frame 1 bit, no frame paying nothing (`_shape_rate.py`) - so there is no
+  population of cheap frames to skip and no tail to gate. The idea that used to be written here, one
+  bit per frame saying "this frame's region is not worth shaping", has a smaller prize than it looked:
+  a skipped field already decodes to the flat word, but at p50 48 against a 1-bit flag the flag only
+  pays in frames whose word would have cost 48 or more, and there are none. What the field is actually
+  owed is a decision about the block mean above, and a listening test that has not happened.
+- **The headline tables are stale and this README says so rather than waiting to be caught.** The
+  rate/quality rows and the RSC2 `+1.70 / +2.94 dB` delta were measured before the 64-bin band, before
+  mid/side, and before the shape field became the default - all three move both the rate and the
+  score, and the shape field alone is a tenth of the bits at 10 kbit/s. Re-measuring means
+  `rate_curve.py` plus `_rsc2_curve.py` over the fixtures, which is real CPU time and has not been
+  spent yet. Until it is, quote those numbers as "last measured before the bit map changed".
+- **Two published tables are not reproducible in this checkout, and one of them was load-bearing.**
+  They were measured on `moz.wav`, and `moz.wav` is not in the repo (it is in `.gitignore` with every
+  other audio extension, which is the right rule and the reason the table outlived the file). One of
+  them is the `fill_audit.py` cap table, and the section that used it now carries `cam15` / `ij15`
+  numbers measured with the corrected audit instead. `perf_check.py`'s two `sine.wav` configs have the
+  same problem and now report SKIP plus an INCOMPLETE exit rather than dying in `wave.open`; the
+  manifest says the fixture was 20 s at 44.1 kHz, which `refsine.py` cannot regenerate as-is, so
+  re-blessing those two rows is a deliberate act and not a re-run.
+- **EAR's ranking of the fill arms is a loudness ranking, and nothing in `rsc3_ear.py` says so.** The
+  self-test earns it the benefit of the doubt on synthetic pairs and the four-arm table takes it back
+  on real ones. Either `--self-test` grows a case where the fill is illegal (a band filled above its
+  own threshold, which the current "spectrum restored" case cannot express), or the tool's docstring
+  has to carry the limit. Left as it is, the next person to run EAR on two fill arms will read a
+  verdict out of it.
 - The model is numpy. Encoding is far too slow for real time, and the decoder does not exist.

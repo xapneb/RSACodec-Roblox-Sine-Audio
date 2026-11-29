@@ -142,11 +142,21 @@ def main():
         print("   no perf_manifest.json yet: run perf_check.py --bless on a tree you believe is "
               "right, and every later run will be checked against it")
         sys.exit(1)
-    bad, missing = [], []
+    bad, missing, skipped = [], [], []
     print(f"\n  {'config':9s} {'encode':>7s} {'decode':>7s} {'payload':>10s}   check")
     te = td = 0.0
     for src, args, tag in RUNS:
         src = fixture(src)
+        # A fixture that is not in the checkout is an environment gap, not a codec failure, and it
+        # used to abort the whole run from inside wave.open with a traceback about a path nobody
+        # typed - so the four configs that COULD be checked went unchecked too. Skip the one, name
+        # it, and still refuse to call the run clean: two of six is not a pass, whatever the other
+        # four say, and a gate that reads green on a fresh clone is a gate nobody can use.
+        if not os.path.exists(src):
+            skipped.append(tag)
+            print(f"  {tag:9s} {'-':>7s} {'-':>7s} {'-':>10s}   SKIP: {os.path.relpath(src, HERE)}"
+                  f" is not in this checkout")
+            continue
         cur_p, cur_w = os.path.join(CACHE, f"new_{tag}.rsc3"), os.path.join(CACHE, f"new_{tag}.wav")
         et = encode(src, args, cur_p)
         size = os.path.getsize(cur_p)
@@ -180,7 +190,10 @@ def main():
         print("  MISMATCHED: " + ", ".join(f"{t} ({' '.join(d)})" for t, d in bad))
     if missing:
         print("  NO REFERENCE FOR: " + ", ".join(missing))
-    sys.exit(1 if bad or missing else 0)
+    if skipped:
+        print(f"  SKIPPED, NOT CHECKED: {', '.join(skipped)}   "
+              f"{len(skipped)} of {len(RUNS)} configs. This run is INCOMPLETE, not clean.")
+    sys.exit(1 if bad or missing or skipped else 0)
 
 
 if __name__ == "__main__":

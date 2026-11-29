@@ -84,7 +84,15 @@ def measure(rec, x, sr, width):
     width = rec["frames"][0][3]
     nb = (N2 // 2) // width
     bits = np.array([f[1] for f in rec["frames"]], np.int64)
-    A = r3.analyse(x, N2)[0][:nfr]
+    # Amplitude domain, the way the encoder has it. `analyse` returns coefficients on the raw
+    # transform scale and `amplitude` rescales them by 4/N, which is 60.2 dB, so leaving this on the
+    # raw coefficients asks `threshold_dbfs` a dBFS question in a domain 60 dB hot: every threshold
+    # comes out 60 dB above the one the allocator actually obeyed. That does not read as a wrong
+    # number, it reads as a clean one - a fill word sits in the -120..0 dBFS range, so an overshoot
+    # under 60 dB cannot register at all, and the arms this audit exists to clear come out at
+    # "0 bins over, worst +0.0 dB" while the mean arm, whose overshoot runs past 80 dB, still shows.
+    # The hole column was inflated by the same 60 dB: it subtracts a nominal level from this A.
+    A = r3.amplitude(r3.analyse(x, N2)[0], N2)[:nfr]
     thr = r3.threshold_dbfs(20.0 * np.log10(np.maximum(np.abs(A), 1e-30)), sr, N2 // 2,
                             psycho=True)[:nfr]
     A3 = A.reshape(nfr, nb, width)
