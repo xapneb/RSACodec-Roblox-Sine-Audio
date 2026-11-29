@@ -470,14 +470,14 @@ def main():
     ap.add_argument("--pvq-cap", type=int, default=0,
                     help="max pulses in one band. 0 spends only the bits that "
                          "band's scalar mantissas would have used")
-    ap.add_argument("--shape-block", dest="shape_block", choices=("auto", "2", "4", "8"),
+    ap.add_argument("--shape-block", dest="shape_block", choices=("auto", "1", "2", "4", "8"),
                     default="auto",
-                    help="bands per shape word. auto (default) writes the wide word, which on "
-                         "beep.wav costs a tenth of the shape field at 10 kbit/s and two thirds "
-                         "of it at 24, and scores higher ES at both. 2 is the previous "
-                         "bitstream, byte for byte, and is here for A/B against it. The width "
-                         "goes in the header, so a decoder never has to agree with anything "
-                         "the encoder decided")
+                    help="bands per shape word. auto (default) is 2: one level across two "
+                         "bands, 750 Hz at 24 kbit/s and 1500 Hz at 12, instead of the wide "
+                         "word's 1500 and 3000. 4 spends less and scores higher ES. 1 is the "
+                         "band's own level, and the rate solve drops planes to pay for it. "
+                         "The width goes in the header, so a decoder never has to agree with "
+                         "anything the encoder decided")
     stereo = ap.add_mutually_exclusive_group()
     stereo.add_argument("--ms", dest="ms", action="store_true",
                         help="code a stereo band as mid/side when the quieter of mid and "
@@ -494,9 +494,7 @@ def main():
     # One geometry for the whole file, chosen before the rate solve so the solve and the
     # payload agree, and written to the header so the decoder reads what was written. Band width
     # belongs to that choice, and is taken below because its rule needs the sample rate.
-    if args.shape_block == "auto":
-        sblock = st.SHAPE_BLOCK_WIDE
-    elif args.shape_block == "2":
+    if args.shape_block == "auto" or args.shape_block == "2":
         sblock = st.SHAPE_BLOCK
     else:
         sblock = int(args.shape_block)
@@ -643,8 +641,8 @@ def main():
           + (", pyramid vectors on every live band" if args.pvq else "")
           + (", mid/side where that split is quieter" if ms_rows is not None else "")
           + (f", mask lifted {args.temporal:.0f} dB into an attack" if args.temporal else "")
-          + (f", shape words span {sblock} bands"
-             if args.fill_shape and sblock != st.SHAPE_BLOCK else ""))
+          + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")
+             if args.fill_shape else ""))
     # The fields must add up to the bytes. Attributed bits can only differ from the file by
     # the final byte-flush padding, so a drift over 7 bits means a field went unwritten, or
     # read twice, and no rate number printed below is worth quoting.

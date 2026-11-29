@@ -228,15 +228,18 @@ for block in (1, 2, 4, 8, 16):
         # the reader's own position, in bits: 8 * bytes drawn, minus what it has still parked
         ok_bits = ok_bits and 8 * r.i - r.n == written
 check("shape words round-trip at every width", ok_read,
-      f"{lit:,} lit bands over 5 widths, {cur.SHAPE_BLOCK} to 16 bands per word")
+      f"{lit:,} lit bands over 5 widths, 1 to 16 bands per word")
 check("  and the writer's bits are what the reader spends", ok_bits,
       "bit for bit, on every one of them")
 geom = all(cur.shape_block(cur.shape_block_shift(b) << cur.SHAPE_BLOCK_SHIFT_W) == b
-           for b in (2, 4, 8, 16))
+           for b in (1, 2, 4, 8, 16))
 legacy = cur.shape_block(cur.FILL_FLAG | cur.SHAPE_FLAG | cur.PVQ_FLAG
                          | cur.MS_FLAG | cur.GAIN_FLAG) == cur.SHAPE_BLOCK
-check("the header says how wide a shape word is", geom and legacy,
-      f"2/4/8/16 round-trip, and a file that says nothing reads {cur.SHAPE_BLOCK}")
+# The unit bit is the one-band word even if a shift is set beside it. A decoder that
+# masked the bit off would read an old two-band file as one band, or the reverse.
+unit = cur.shape_block(cur.SHAPE_UNIT | cur.SHAPE_BLOCK_SHIFT) == cur.SHAPE_BLOCK_BAND
+check("the header says how wide a shape word is", geom and legacy and unit,
+      f"1/2/4/8/16 round-trip, and a file that says nothing reads {cur.SHAPE_BLOCK}")
 
 # 4 ------------------------------------------------------------------ shape field
 # The shape field is new grammar with a derived region, so its whole correctness claim is that

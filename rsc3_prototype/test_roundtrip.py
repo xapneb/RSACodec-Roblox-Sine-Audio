@@ -108,6 +108,9 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     fill = bool(flags & st.FILL_FLAG)
     shape = bool(flags & st.SHAPE_FLAG)
     pvq = bool(flags & st.PVQ_FLAG)
+    # The shape width is a header field. Rebuilding the file at the function default
+    # while the CLI wrote a different width makes a correct decoder look broken.
+    sblock = st.shape_block(flags)
     cap = 0
     if "--pvq-cap" in extra:
         cap = int(extra[extra.index("--pvq-cap") + 1])

@@ -103,30 +103,45 @@ _MS_SCALE = float(np.sqrt(0.5))
 SHAPE_FLAG = 2
 SHAPE_F0 = 2000.0
 # Header bits 5 and 6 carry how wide a shape word is: the field is log2(block / SHAPE_BLOCK),
-# so a file that says nothing is the fine two-band stream, byte for byte, and every file made
-# before this field existed still decodes as it was made. The width is here rather than derived
-# from the rate so that a decoder reading a file does not have to want what the encoder wanted:
-# eight bands on a file that only meant two is a desync, not a difference of opinion, and the
-# drift check catches that far too late to be cheap.
+# so a file that says nothing is the two-band stream, byte for byte, and every file made
+# before this field existed still decodes as it was made. Bit 7 is the one-band word. It is
+# its own bit because the base cannot move: a shift of 0 already means two bands in every
+# file that says nothing, and reading those as one band would desync them. The width is here
+# rather than derived from the rate so that a decoder reading a file does not have to want
+# what the encoder wanted. Eight bands on a file that only meant two is a desync, not a
+# difference of opinion, and the drift check catches that far too late to be cheap.
 SHAPE_BLOCK_SHIFT = 32 | 64
 SHAPE_BLOCK_SHIFT_W = 5
-# The default above SHAPE_BLOCK, which is what a file gets unless --shape-block says otherwise.
-# Chosen on beep.wav at two rates, and it won both: 145 b/f against 221 at 24 kbit/s per
-# channel, ES 10.016 against 9.565, and 119 b/f against 206 at 10 kbit/s, ES 6.553 against
-# 5.774 - where it is also 2% cheaper, because the fine words would otherwise be buying
-# nothing. The trade it gives up is painting error, which ES cannot see: 1.15 dB median / 3.2 dB
-# at the 90th percentile on two bands, against 1.40 / 4.26 here. It is a real trade, and the
-# rate is not what decides it - the field is roughly a fifth of the file either way.
+SHAPE_UNIT = 128
+# Four bands, kept as --shape-block 4. It was the default because it won on ES, which cannot
+# see a shelf: on beep.wav, 145 b/f against 221 at 24 kbit/s per channel, ES 10.016 against
+# 9.565, and 119 b/f against 206 at 10 kbit/s, ES 6.553 against 5.774. Painting error went
+# the other way, 1.40 dB median / 4.26 dB at the 90th against 1.15 / 3.2 on two bands.
+# At the 32-bin bands a 24 kbit/s file uses, four bands is one level across 1500 Hz, and at
+# the 64-bin bands a 12 kbit/s file uses it is 3000 Hz. On 6 s of beep.wav the power mean
+# inside that 1500 Hz shelf misses the band by 1.85 dB median and 5.3 dB at the 90th.
 SHAPE_BLOCK_WIDE = 4
-# Two bands, about 375 Hz. Eight bands was one power mean across 1.5 kHz, and that mean
+# Two bands is what a header that says nothing means. About 375 Hz on the old 16-bin grid,
+# 750 Hz at the 32-bin grid. Eight bands was one power mean across 1.5 kHz, and that mean
 # sits on the loud end of a falling block, so the top of the block plays hot. On the loud
 # 8 s of beep.wav, at the same plane count, a painted band within 36 dB of the frame peak
 # was off by 2.0 dB median and 5.2 dB at the 90th percentile. Two bands brings that to
-# 1.3 and 3.3. One band is always flat, so the gate below would paint an isolated partial.
-# A pair still codes 0 when one side is silence. The finer words cost about 130 bits/frame
-# and the 12 kbit/s solve on that slice drops from 17 planes to 11 to stay on the rate.
-# Moving this changes every SHAPE_FLAG file.
+# 1.3 and 3.3. A pair still codes 0 when one side is silence, which is the smear the
+# flatness gate is there to refuse. The finer words cost about 130 bits/frame and the
+# 12 kbit/s solve on that slice drops from 17 planes to 11 to stay on the rate.
+# This constant stays 2. Moving it would change every SHAPE_FLAG file that stored a shift
+# of 0. The one-band word is SHAPE_UNIT. auto writes this width, not the wide one. Four
+# bands is one level across 1500 Hz at 24 kbit/s and 3000 Hz at 12. Two bands halves that
+# shelf. The wide word remains --shape-block 4, and it still wins ES.
 SHAPE_BLOCK = 2
+# One band per word, --shape-block 1. A single band has no neighbour for the flatness gate
+# to catch, so the gate is idle and only the depth knee refuses the word: an isolated
+# partial stays in its own band instead of being averaged across the next one. On 6 s of
+# beep.wav the within-word miss is 0, against 1.37 / 3.94 dB for two bands and 1.85 / 5.3
+# for four, at 32-bin bands. It is not the default. The side info is about 182 b/f against
+# 71 for four bands at 11 planes on that slice, and the rate solve pays by opening fewer
+# planes. Two bands is the width auto writes.
+SHAPE_BLOCK_BAND = 1
 # Geometric mean over arithmetic mean of the band powers in a block. A single partial sits
 # near 0, because the empty neighbours crush the geometric mean, and the power mean would
 # play those neighbours at the partial's level. Noise that actually fills the block sits
@@ -1029,20 +1044,28 @@ def shape_reg(sr, n2, width):
 def shape_block(flags):
     """Bands per shape word, read off the header like the region is. Not sending a file's
     geometry is how a decoder gets to disagree with the encoder about it, and this one is
-    worth two header bits rather than a per-frame field."""
-    return SHAPE_BLOCK << ((int(flags) & SHAPE_BLOCK_SHIFT) >> SHAPE_BLOCK_SHIFT_W)
+    worth header bits rather than a per-frame field. The unit bit wins over the shift, so a
+    file that sets both still reads as one band instead of as a width nobody wrote."""
+    flags = int(flags)
+    if flags & SHAPE_UNIT:
+        return SHAPE_BLOCK_BAND
+    return SHAPE_BLOCK << ((flags & SHAPE_BLOCK_SHIFT) >> SHAPE_BLOCK_SHIFT_W)
 
 
 def shape_block_shift(block):
     """The header bits that say `block`, which is shape_block's inverse and the encoder's
     only way to be honest about what it wrote. An unrepresentable width is refused here
-    rather than encoded as something a decoder will misread into a different stream."""
+    rather than encoded as something a decoder will misread into a different stream.
+    One band is the unit bit, not a shift, so the value returned is already in the same
+    units as the two-bit field: the caller shifts it by SHAPE_BLOCK_SHIFT_W."""
+    if int(block) == SHAPE_BLOCK_BAND:
+        return SHAPE_UNIT >> SHAPE_BLOCK_SHIFT_W
     k, b = 0, SHAPE_BLOCK
     while b < int(block):
         b, k = b << 1, k + 1
-    if b != int(block):
-        raise ValueError(f"shape block {int(block)} is not a power-of-two multiple of "
-                         f"{SHAPE_BLOCK}")
+    if b != int(block) or k > 3:
+        raise ValueError(f"shape block {int(block)} is not 1 or a power-of-two multiple of "
+                         f"{SHAPE_BLOCK} up to 16")
     return k
 
 

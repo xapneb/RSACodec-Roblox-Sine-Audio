@@ -166,8 +166,8 @@ def main():
              if h['flags'] & st.PVQ_FLAG else "")
           + (", mid/side on the marked bands"
              if h['flags'] & st.MS_FLAG else "")
-          + (f", shape words span {sblock} bands"
-             if h['flags'] & st.SHAPE_FLAG and sblock != st.SHAPE_BLOCK else ""))
+          + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")
+             if h['flags'] & st.SHAPE_FLAG else ""))
     if g < 1.0:
         print(f"   playback gain {20 * np.log10(g):+.2f} dB")
     print(f"   wrote {args.output}  ({os.path.getsize(args.output):,} B)")
