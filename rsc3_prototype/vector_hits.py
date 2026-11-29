@@ -142,7 +142,7 @@ def score(x, sr, X3all, nfr, ball, mant, Eall, thr3, hz, extra=0.0):
     not a belief) plus `extra` bits/frame that some other code pays, plus the quality rulers and
     the oscillator count."""
     tot = st.frame_costs(Eall, ball, mant, W,
-                         [st.run_fill_words(st.band_fill_cap(X3all[f], thr3[f]), ball[f], "safe")
+                         [st.run_fill_words(st.band_fill_level(X3all[f]), ball[f], "safe")
                           for f in range(nfr)])
     nfr_total = float(tot.sum())
     frate = sr / (N2 / 2)
@@ -187,8 +187,7 @@ def arm_scalar(x, sr, budgets):
         mant = np.array([st.quantise_bands(A3[f], Eall[f], bits[f]) for f in range(nfr)])
         rows.append((B,) + score(x, sr, np.array([st.reconstruct_bands(Eall[f], bits[f], mant[f],
                                                                      st.run_fill_words(
-                                                                         st.band_fill_cap(A3[f],
-                                                                                          thr3[f]),
+                                                                         st.band_fill_level(A3[f]),
                                                                          bits[f], "safe"), f, W)
                                                   for f in range(nfr)]),
                                  nfr, bits, mant, Eall, thr3, hz))
@@ -214,7 +213,7 @@ def arm_hits(x, sr, base, f0, R, m, budgets):
         prev_Er = np.zeros(1, np.int64)
         for f in range(nfr):
             X[f] = st.reconstruct_bands(Eall[f], bits[f], mant[f],
-                                        st.run_fill_words(st.band_fill_cap(A3[f], thr3[f]),
+                                        st.run_fill_words(st.band_fill_level(A3[f]),
                                                           bits[f], "safe"), f, W)
             if not reg.any():
                 continue

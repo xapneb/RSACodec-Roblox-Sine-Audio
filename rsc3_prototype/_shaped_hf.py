@@ -179,12 +179,12 @@ def arm_shape(x, sr, base, f0, mode, G, budgets, unmasked_cap=False):
         for f in range(nfr):
             # The flat words always ship mask-safe, exactly as they do today; unmasked_cap only
             # changes the SHAPE ceiling, so the comparison isolates what the mask is doing.
-            fl = st.run_fill_words(st.band_fill_cap(A3[f], thr3[f]), bits[f], "safe")
+            fl = st.run_fill_words(st.band_fill_level(A3[f]), bits[f], "safe")
             fillw.append(fl)
             X[f] = st.reconstruct_bands(Eall[f], bits[f], mant[f], fl, f, W)
             if mode != "flat" and reg.any():
-                cap = (st.band_fill_cap(A3[f], None) if unmasked_cap
-                       else st.band_fill_cap(A3[f], thr3[f]))
+                cap = (st.band_fill_level(A3[f]) if unmasked_cap
+                       else st.band_fill_level(A3[f]))
                 lv, cost = shape_levels(cap, bits[f], reg, mode, G)
                 extra += cost
                 for j, lvl in lv.items():

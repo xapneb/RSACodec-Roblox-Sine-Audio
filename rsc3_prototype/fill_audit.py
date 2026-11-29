@@ -4,17 +4,25 @@ Three arms run against the same allocation, so the only difference between them 
 bands are covered, and how much that coverage costs:
 
   off      silence, which is what a hole sounds like
-  safe     one level word per run of dead bands, levelled by the mask
+  flat     one level word per run of dead bands, no per-band detail
+  shape    the per-block words on top. This is the shipped arm: the level is the band's own
+           energy and no mask caps it.
   mean     one level word per run, levelled by the run's own energy
-  shape    the per-block words on top, which is where per-band detail lives
+  capped   the retired law, where a dead band may only be filled to what the quietest bin in it
+           hides. The codec has no ceiling any more, so this arm puts one back inside the audit to
+           keep the trade measurable instead of remembered fondly.
 
-Three numbers, because they belong to three different arguments:
+Four numbers, because they belong to four different arguments:
 
   cost   the fill field's bits as a share of the file, and the rate that gives up for it
   cover  how many of the dead bands get anything at all, and how far below the source's own
          band energy that floor sits
-  law    filled bins against the source's masking threshold, and the worst overshoot. Zero is
-         the contract for `safe`; the others are options precisely because they break it.
+  law    filled bins against the source's masking threshold, and the worst overshoot. The shipped
+         filler has no ceiling, so this is no longer pass/fail - it is the size of the bet.
+  ear    the excitation score of the decoded file against the source, beside the gain-fitted ES
+         that used to be the only number in this report. ES cannot tell a filled hole from a hole,
+         because uncorrelated energy adds power either way, so on this table ES is the control and
+         EAR is the verdict. See rsc3_ear.py.
 
 The levels it measures are the ones the reconstruction call was handed, so they are what a
 decoder plays, not the encoder's opinion of them.
@@ -27,16 +35,34 @@ sys.path.insert(0, HERE)
 import librosa
 import rsc3_codec as r3
 import rsc3_stream as st
+import rsc3_ear
 
 N2 = 4096
 HOP = N2 // 2
 EPS = 0.5                      # dB, the tolerance the level word's own grid leaves
 
 
-def capture(src, rate, width, extra):
-    """Encode for real, and keep what the reconstruction was handed per frame."""
+def capture(src, rate, width, extra, sr=48000, stream="", decoded=""):
+    """Encode for real, decode what it wrote, and keep what the reconstruction was handed.
+
+    `capped` is the one arm the encoder cannot produce: the ceiling came out of the codec, so the
+    level function is put back for the run and taken off again in the `finally`. A patch in an
+    audit tool rather than a flag, which is the point - nothing in the shipped path can reach it.
+    """
     rec = {"frames": [], "caps": None, "bits": None}
     saved = {}
+    capped = "--capped-patch" in extra
+    extra = [e for e in extra if e != "--capped-patch"]
+
+    def level(A3):
+        lvl = saved["level"](A3)
+        if capped:
+            A3 = np.asarray(A3, np.float64)
+            nfr, nb, w = A3.shape
+            A_db = 20.0 * np.log10(np.maximum(np.abs(A3.reshape(nfr, nb * w)), 1e-30))
+            thr = r3.threshold_dbfs(A_db, sr, nb * w, psycho=True).reshape(nfr, nb, w)
+            lvl = np.minimum(lvl, np.maximum(np.min(thr, axis=-1), st.FILL_FLOOR))
+        return lvl
 
     def words_all(cap_all, b_all, mode="safe"):
         rec["caps"] = np.asarray(cap_all, np.float64)
@@ -50,17 +76,25 @@ def capture(src, rate, width, extra):
 
     saved["words"] = st.run_fill_words_all
     saved["rec"] = st.reconstruct_bands
+    saved["level"] = st.band_fill_level
     st.run_fill_words_all = words_all
     st.reconstruct_bands = rec_band
+    st.band_fill_level = level
     buf = io.StringIO()
-    sys.argv = ["rsc3_encode.py", src, "--bitrate", str(rate), "--band-width", str(width),
-                "--pvq", "--ms"] + list(extra)
+    sys.argv = ["rsc3_encode.py", src, "-o", stream, "--bitrate", str(rate),
+                "--band-width", str(width), "--pvq", "--ms"] + list(extra)
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
             runpy.run_path(os.path.join(HERE, "rsc3_encode.py"), run_name="__main__")
     finally:
         st.run_fill_words_all = saved["words"]
         st.reconstruct_bands = saved["rec"]
+        st.band_fill_level = saved["level"]
+    # Decoded after the recorder comes off, or it catches the decoder's own frames too and every
+    # count in measure() is double.
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        sys.argv = ["rsc3_decode.py", stream, "-o", decoded]
+        runpy.run_path(os.path.join(HERE, "rsc3_decode.py"), run_name="__main__")
     text = buf.getvalue()
 
     def grab(pat, cast=float, default=0.0):
@@ -144,6 +178,10 @@ def one(path_mono, rate, arm, width, sr):
     import tempfile
     fd, wav = tempfile.mkstemp(prefix="fill_audit_", suffix=".wav")
     os.close(fd)
+    fd, stream = tempfile.mkstemp(prefix="fill_audit_", suffix=".rsc3")
+    os.close(fd)
+    fd, dec = tempfile.mkstemp(prefix="fill_audit_", suffix=".wav")
+    os.close(fd)
     with wave.open(wav, "wb") as wv:
         wv.setnchannels(1)
         wv.setsampwidth(2)
@@ -153,11 +191,16 @@ def one(path_mono, rate, arm, width, sr):
              "flat": ["--fill", "--fill-mode", "safe", "--no-fill-shape"],
              "mean": ["--fill", "--fill-mode", "mean", "--no-fill-shape"],
              "shape": ["--fill", "--fill-mode", "safe", "--fill-shape"],
-             "both": ["--fill", "--fill-mode", "safe", "--fill-shape"]}[arm]
-    rec, got = capture(wav, rate, width, extra)
+             "capped": ["--fill", "--fill-mode", "safe", "--fill-shape",
+                        "--capped-patch"]}[arm]
+    rec, got = capture(wav, rate, width, extra, sr, stream, dec)
     m = measure(rec, ch, sr, width)
+    y = rsc3_ear.read_wav(dec)[0]
+    for gone in (wav, stream, dec):
+        os.unlink(gone)
     if m is None:
         return None
+    got["ear"] = rsc3_ear.score(ch, y, sr)["ear"]
     # The fill field's own share: the run words' bits are 1 + 8 per run whenever the run is lit.
     run_bits = 0
     for f, (fr, b, lvs, w, sh) in enumerate(rec["frames"]):
@@ -186,8 +229,8 @@ if __name__ == "__main__":
             if d is None:
                 continue
             cover = 100.0 * d["lit_bands"] / max(d["dead"], 1)
-            print("  %4dk %-5s %6.2f kbit/s  ES %5.2f  dead %6d  lit %5.1f%%  "
-                  "bins over %6d (%4.2f%%)  worst %+5.1f dB  hole %+5.1f dB  fill field %4.1f%%"
-                  % (rate, arm, d["kbps"], d["es"], d["dead"], cover, d["over"],
+            print("  %4dk %-6s %6.2f kbit/s  EAR %5.2f  ES %5.2f  dead %6d  lit %5.1f%%  "
+                  "over %4.2f%%  worst %+5.1f dB  hole %+5.1f dB  fill %4.1f%%"
+                  % (rate, arm, d["kbps"], d["ear"], d["es"], d["dead"], cover,
                      100.0 * d["over"] / max(d["filled"], 1), d["worst"],
                      d["hole"] / max(d["hole_n"], 1), 100.0 * d["fill_bits"] / max(d["bits"], 1)))

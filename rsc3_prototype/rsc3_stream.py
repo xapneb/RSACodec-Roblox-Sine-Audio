@@ -998,40 +998,24 @@ def run_fill_words(cap_db, b_band, mode="safe"):
     return out
 
 
-def band_fill_cap(A_band, thr_band=None):
+def band_fill_level(A_band):
     """
-    The ceiling a band may be filled to: its own energy, and no more than the quietest bin in it
-    can hide. The second half is not decoration. A flat floor across a band is masked only if
-    its WEAKEST bin masks it, so the band's share of the cap is the minimum threshold over its
-    bins - using the band's summed masking capacity, or its mean, lets the quiet bins through,
-    which is precisely the mistake that made the first version of this audible.
+    The level a dead band is filled to: its own energy, in dB. Nothing else decides it.
 
-    Without thr_band this degrades to "fill at the band's energy", which is what the earlier
-    experiment did, and is what this file exists to prove is not safe.
+    There is no mask ceiling, and the trade being made should be stated rather than buried.
+    Capping a dead band at the quietest threshold inside it - which is what this function used to
+    do, and what the `capped` arm in fill_audit.py still puts back - measures on the first 20 s of
+    moz.wav at 24 kbit/s as 6.3% of dead bands filled and zero bins above their own mask, against
+    48.8% filled and 38.1% of filled bins over mask, the worst by 38 dB, with no ceiling.
+
+    The ceiling lost that argument on the excitation score, not on a hunch: capped EAR 1.74 against
+    1.74 for filling nothing at all, and 0.46 for filling everything. A law that cannot beat silence
+    is not a safety property, it is a mute button with a proof attached. ES ranked the arms the
+    other way at every rate measured, which is the reason it is not the ruler for this field -
+    see rsc3_ear.py, and the table in fill_audit.py's docstring.
     """
-    # Last axis is the bins. A stack of frames is the same reduction, one cap per band.
-    lvl = 10.0 * np.log10(np.maximum((np.asarray(A_band) ** 2).mean(axis=-1), 10 ** FILL_FLOOR))
-    if thr_band is None:
-        return lvl
-    floor = np.maximum(np.min(np.asarray(thr_band), axis=-1), FILL_FLOOR)
-    return np.minimum(lvl, floor)
-
-
-def shape_level_cap(A_band, thr_band, b_band):
-    """What the shape field may paint: a live band keeps its own energy, a dead band takes the
-    mask ceiling instead. The distinction is not pedantry. `shape_window` measures the frame's
-    loudness off the same array it paints from, so capping every band would drag the frame peak
-    down with it and then tell itself the frame had no treble to fill - which reads as a quieter
-    file, not a safer one, and costs coverage for no legality. Dead bands are the only place a
-    shape word is ever written, so that is the only place a ceiling has to be.
-    """
-    lvl = band_fill_cap(A_band, None)
-    if thr_band is None:
-        return lvl
-    dead = np.asarray(b_band) <= 0
-    return np.where(dead, np.minimum(lvl, band_fill_cap(A_band, thr_band)), lvl)
-
-
+    # Last axis is the bins. A stack of frames is the same reduction, one level per band.
+    return 10.0 * np.log10(np.maximum((np.asarray(A_band) ** 2).mean(axis=-1), 10 ** FILL_FLOOR))
 def shape_reg(sr, n2, width):
     """Which bands the shape field covers: band centres above SHAPE_F0. Derived, never sent -
     the decoder already knows sr, n2 and width from the header, and a field whose position is
@@ -1920,17 +1904,14 @@ def read_pvq_band(r, width, E, b):
     return pvq_synth_band(pvq_from_index(idx, width, k), q, E, b)
 
 
-def fill_codes_all(A3all, ball, thr_all=None, mode="safe"):
+def fill_codes_all(A3all, ball, mode="safe"):
     """
-    Per-frame transport words for a whole file, derived only from the analysis, the mask and the
-    allocation - so the estimator that picks a bitrate charges exactly what the writer will
-    write, without being told anything extra. One iteration of the zip is one frame.
+    Per-frame transport words for a whole file, derived only from the analysis and the allocation
+    - so the estimator that picks a bitrate charges exactly what the writer will write, without
+    being told anything extra. One iteration of the zip is one frame.
     """
-    out = []
-    thr_all = [None] * len(A3all) if thr_all is None else thr_all
-    for A3, b, thr in zip(A3all, ball, thr_all):
-        out.append(run_fill_words(band_fill_cap(A3, thr), b, mode))
-    return out
+    return [run_fill_words(band_fill_level(A3), b, mode)
+            for A3, b in zip(A3all, ball)]
 
 
 def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, shape=None,

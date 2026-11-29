@@ -42,10 +42,10 @@ for mode, G, tag in (("flat", 1, "flat"), ("block", 16, "blk16"), ("bins", 1, "b
     mant = np.array([vh.st.quantise_bands(A3[f], Eall[f], bits[f]) for f in range(nfr)])
     X = np.zeros((nfr, nb, vh.W))
     for f in range(nfr):
-        fl = vh.st.run_fill_words(vh.st.band_fill_cap(A3[f], thr3[f]), bits[f], "safe")
+        fl = vh.st.run_fill_words(vh.st.band_fill_level(A3[f]), bits[f], "safe")
         X[f] = vh.st.reconstruct_bands(Eall[f], bits[f], mant[f], fl, f, vh.W)
         if mode != "flat":
-            lv, _ = sh.shape_levels(vh.st.band_fill_cap(A3[f], thr3[f]), bits[f], reg, mode, G)
+            lv, _ = sh.shape_levels(vh.st.band_fill_level(A3[f]), bits[f], reg, mode, G)
             for j, lvl in lv.items():
                 X[f][int(j)] = vh.st.fill_noise(int(j), f, vh.W) * 10.0 ** (0.05 * lvl)
     y = vh.r3.synthesise(X.reshape(nfr, -1) * (vh.N2 / 4.0), vh.N2, x.shape[0])

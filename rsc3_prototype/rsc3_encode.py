@@ -100,19 +100,15 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
         pvq_costs = None
     fills = None
     shapes = None
-    # Same rule encode_channel uses for needing a mask: the run law wants it, and so does the
-    # shape word's ceiling, and only when a field is actually being written. Where either side
-    # got a mask the other did not, the drift check would be the only thing left telling the
-    # truth, and it only reports a number, not which field forgot to ask.
-    need_thr = (fill and mode == "safe") or (fill and shape)
-    cap_thr = thr.reshape(nfr, nb, WIDTH) if (need_thr and thr is not None) else None
+    # Both fields are painted from one array now: the band's own energy. The shape word used to
+    # ask for the mask as a ceiling and the run law used to ask for it per band; neither does, so
+    # the rate model has one fewer thing it can disagree with the writer about.
+    lvl = st.band_fill_level(A3) if (fill or shape) else None
     if fill:
-        caps = st.band_fill_cap(A3, cap_thr if mode == "safe" else None)
-        fills = st.run_fill_words_all(caps, bits, mode)
+        fills = st.run_fill_words_all(lvl, bits, mode)
     if shape:
         reg = st.shape_reg(sr, nc * 2, WIDTH)
-        energy = st.shape_level_cap(A3, cap_thr, bits)
-        shapes = st.shape_window(energy, bits, reg, sblock)
+        shapes = st.shape_window(lvl, bits, reg, sblock)
     return int(st.frame_costs(E, bits, mant, WIDTH, fill_levels=fills,
                               shape_fields=shapes, pvq_costs=pvq_costs).sum()) + _mask_bits(ms)
 
@@ -340,20 +336,14 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         ms = np.asarray(ms, np.uint8)
         if ms.shape != (nfr, nb):
             raise ValueError(f"mid/side mask is {ms.shape}, expected {(nfr, nb)}")
-    # The fill ceiling is a masking question, and the allocation already knows the mask, so
-    # taking the same threshold here is not extra theory - it is the same number, asked for.
-    # "mean" fill does not need the run ceiling and getting it anyway would cost a mask per
-    # frame for nothing. The shape field does need it: a shape word is the band's own energy,
-    # and a band that was given no bits is precisely a band whose energy it could not hide.
-    # Uncapped, that is not a small slip - measured through the real files, the shape field put
-    # three bins in five above the mask it was filling, and the worst of them by 40 dB. See
-    # fill_audit.py, which is what that sentence is standing on.
-    need_thr = (fill and mode == "safe") or (fill and shape)
+    # The filler is not a masking question any more: it fills a dead band at that band's own
+    # energy, whatever the mask says is hideable there. So the run law and the shape word both
+    # read levels, and the only thing that still wants a threshold is the allocation itself -
+    # `run_cap` below, and pyramids. What the filler then costs in audibility is measured, not
+    # assumed, by fill_audit.py against rsc3_ear.py.
     run_cap = fill and mode == "safe"
-    if A_db is None and (need_thr or thr is not None):
+    if A_db is None and thr is not None:
         A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
-    if need_thr and thr is None:
-        thr = r3.threshold_dbfs(A_db, sr, nc, psycho=psycho)
     bits = band_bits(A, sr, budget, psycho, A_db=A_db,
                      thr=thr if (pvq or run_cap or thr is not None) else None,
                      pvq=pvq)
@@ -371,11 +361,10 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         M_all = st.quantise_bands(A3, E_all, bits)
         recs_all = None
         pulses_all = None
-    thr3 = thr.reshape(nfr, nb, WIDTH) if need_thr else None
-    caps = st.band_fill_cap(A3, thr3 if mode == "safe" else None) if fill else None
-    energy = st.shape_level_cap(A3, thr3, bits) if shape else None
+    lvl = st.band_fill_level(A3) if (fill or shape) else None
+    caps = lvl if fill else None
     reg = st.shape_reg(sr, 2 * nc, WIDTH) if shape else None
-    shapes = st.shape_window(energy, bits, reg, sblock) if shape else None
+    shapes = st.shape_window(lvl, bits, reg, sblock) if shape else None
     # The fill words are a pure function of this frame's dead runs and its own ceilings, so
     # they can be computed for every frame before the loop instead of inside it. Nothing here
     # decides anything: it is the same level and slope the per-frame call would have returned.

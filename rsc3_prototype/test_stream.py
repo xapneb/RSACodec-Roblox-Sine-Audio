@@ -266,7 +266,7 @@ else:
     for f in range(nf):
         e = cur.band_exponents(A3[f])
         m = cur.quantise_bands(A3[f], e, bits[f])
-        sf = cur.shape_field(cur.band_fill_cap(A3[f], thr3[f]), bits[f], reg)
+        sf = cur.shape_field(cur.band_fill_level(A3[f]), bits[f], reg)
         _, field = cur.write_frame(wf, e, bits[f], m, pe, pb, W, shape=sf)
         sh.append(cur.shape_expand(sf, bits[f], reg))
         SF.append(field[4])

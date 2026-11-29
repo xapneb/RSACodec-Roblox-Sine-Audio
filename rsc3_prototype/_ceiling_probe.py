@@ -44,7 +44,7 @@ nb = st.band_grid(nc, W)
 A3 = A.reshape(nfr, nb, W)
 thr = r3.threshold_dbfs(20 * np.log10(np.maximum(np.abs(A), 1e-30)), sr, nc,
                         psycho=True).reshape(nfr, nb, W)
-cap = st.band_fill_cap(A3[fr], thr[fr])
+cap = st.band_fill_level(A3[fr])
 b = enc.band_bits(A[fr:fr + 1], sr, bpf, True).reshape(nb).astype(np.int64)
 hz = (np.arange(nc) * (sr / N2)).reshape(nb, W).mean(axis=1)
 runs = st.dead_runs(b)
@@ -85,7 +85,7 @@ for lo, hi in ((2e3, 5e3), (5e3, 10e3), (10e3, 14e3), (14e3, 18e3), (18e3, 24e3)
         # The writer's own per-frame count, at this probe's band width. `allocate` here was a
         # leftover from when the probe passed a raw bit rate, and the name it used no longer exists.
         bf = enc.band_bits(A[f:f + 1], sr, bpf, True).reshape(nb).astype(np.int64)
-        capf = st.band_fill_cap(A3[f], thr[f])
+        capf = st.band_fill_level(A3[f])
         wfs = st.run_fill_words(capf, bf, "safe")
         lvf = np.full(nb, -1e9)
         for r, (code, tilt) in zip(st.dead_runs(bf), wfs):
