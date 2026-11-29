@@ -472,12 +472,13 @@ def main():
                          "band's scalar mantissas would have used")
     ap.add_argument("--shape-block", dest="shape_block", choices=("auto", "1", "2", "4", "8"),
                     default="auto",
-                    help="bands per shape word. auto (default) is 2: one level across two "
-                         "bands, 750 Hz at 24 kbit/s and 1500 Hz at 12, instead of the wide "
-                         "word's 1500 and 3000. 4 spends less and scores higher ES. 1 is the "
-                         "band's own level, and the rate solve drops planes to pay for it. "
-                         "The width goes in the header, so a decoder never has to agree with "
-                         "anything the encoder decided")
+                    help="bands per shape word. auto (default) is 4: one level across "
+                         "1500 Hz at 24 kbit/s and 3000 Hz at 12. On 8 s of beep.wav that is "
+                         "the width the rate solve can afford. 2 and 1 halve the shelf, the "
+                         "solve drops a plane to pay for the words, and EAR goes the wrong "
+                         "way (12 kbit/s: 5.03 at four bands, 5.32 at one; 24 kbit/s: 3.30 "
+                         "and 3.54). The width goes in the header, so a decoder never has to "
+                         "agree with anything the encoder decided")
     stereo = ap.add_mutually_exclusive_group()
     stereo.add_argument("--ms", dest="ms", action="store_true",
                         help="code a stereo band as mid/side when the quieter of mid and "
@@ -494,8 +495,8 @@ def main():
     # One geometry for the whole file, chosen before the rate solve so the solve and the
     # payload agree, and written to the header so the decoder reads what was written. Band width
     # belongs to that choice, and is taken below because its rule needs the sample rate.
-    if args.shape_block == "auto" or args.shape_block == "2":
-        sblock = st.SHAPE_BLOCK
+    if args.shape_block == "auto":
+        sblock = st.SHAPE_BLOCK_WIDE
     else:
         sblock = int(args.shape_block)
 

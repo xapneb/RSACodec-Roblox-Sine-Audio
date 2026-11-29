@@ -46,7 +46,7 @@ MANIFEST = os.path.join(HERE, "perf_manifest.json")
 # the output ceiling to be part of the answer, and long enough for the rate solve to mean something.
 DERIVED = {"bench20.wav": ("moz.wav", 20.0)}
 
-# Both mantissa grammars, the two-band default and the wide word, a stereo and a mono file,
+# Both mantissa grammars, the wide default and an explicit two-band word, a stereo and a mono file,
 # and the two rate regimes where the fields change shape. The wide word is pinned on the
 # scalar run, so changing the auto width cannot drop that geometry out of the suite. The
 # list is the coverage; dropping one is a hole.

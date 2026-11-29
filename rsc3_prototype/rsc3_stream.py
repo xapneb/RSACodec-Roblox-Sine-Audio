@@ -120,6 +120,15 @@ SHAPE_UNIT = 128
 # At the 32-bin bands a 24 kbit/s file uses, four bands is one level across 1500 Hz, and at
 # the 64-bin bands a 12 kbit/s file uses it is 3000 Hz. On 6 s of beep.wav the power mean
 # inside that 1500 Hz shelf misses the band by 1.85 dB median and 5.3 dB at the 90th.
+# It stays what auto writes. On 8 s of beep.wav, mask ceiling on, --pvq --fill, the rate
+# solve keeps a plane for this width and drops one for a finer word. At 12 kbit/s per
+# channel: 6 planes, 43.8 shape b/f, 11.50 kbit/s, EAR 5.026. Two bands is 5 planes,
+# 10.54 kbit/s, EAR 5.317. One band is 5 planes, 11.44 kbit/s, EAR 5.322. At 24 kbit/s:
+# 23 planes and EAR 3.302, against 22 planes and 3.424, against 21 planes and 3.538.
+# The same order holds above 2 kHz. Held at one plane count, 12 kbit/s EAR is 5.05,
+# 5.03 and 5.03 for one, two and four bands, and 24 kbit/s is 3.36, 3.35 and 3.30.
+# The finer files land at 12.98 and 25.24 kbit/s against 11.50 and 23.57, so they
+# miss the rate the wide word is on. The shelf is not what the score is buying.
 SHAPE_BLOCK_WIDE = 4
 # Two bands is what a header that says nothing means. About 375 Hz on the old 16-bin grid,
 # 750 Hz at the 32-bin grid. Eight bands was one power mean across 1.5 kHz, and that mean
@@ -130,17 +139,16 @@ SHAPE_BLOCK_WIDE = 4
 # flatness gate is there to refuse. The finer words cost about 130 bits/frame and the
 # 12 kbit/s solve on that slice drops from 17 planes to 11 to stay on the rate.
 # This constant stays 2. Moving it would change every SHAPE_FLAG file that stored a shift
-# of 0. The one-band word is SHAPE_UNIT. auto writes this width, not the wide one. Four
-# bands is one level across 1500 Hz at 24 kbit/s and 3000 Hz at 12. Two bands halves that
-# shelf. The wide word remains --shape-block 4, and it still wins ES.
+# of 0. The one-band word is SHAPE_UNIT. auto writes four bands, SHAPE_BLOCK_WIDE, not this.
+# A header that says nothing still means two.
 SHAPE_BLOCK = 2
 # One band per word, --shape-block 1. A single band has no neighbour for the flatness gate
 # to catch, so the gate is idle and only the depth knee refuses the word: an isolated
 # partial stays in its own band instead of being averaged across the next one. On 6 s of
 # beep.wav the within-word miss is 0, against 1.37 / 3.94 dB for two bands and 1.85 / 5.3
-# for four, at 32-bin bands. It is not the default. The side info is about 182 b/f against
-# 71 for four bands at 11 planes on that slice, and the rate solve pays by opening fewer
-# planes. Two bands is the width auto writes.
+# for four, at 32-bin bands. It is not the default. The rate solve on 8 s of beep.wav,
+# ceiling on, drops a plane to pay for the words and EAR moves from 5.026 to 5.322 at
+# 12 kbit/s and from 3.302 to 3.538 at 24. auto writes four bands.
 SHAPE_BLOCK_BAND = 1
 # Geometric mean over arithmetic mean of the band powers in a block. A single partial sits
 # near 0, because the empty neighbours crush the geometric mean, and the power mean would
