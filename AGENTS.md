@@ -82,7 +82,7 @@ rsc3_prototype/            后继版本，所有度量都从这里跑
 ├── rsc3_codec.py          模型内核：变换、threshold、分配、量化
 ├── rsc3_progress.py       终端进度条
 ├── test_stream.py         语法回归；缺 rsc2_testing_lab fixture 时打 SKIP 而不是崩
-├── test_roundtrip.py      encode -> file -> decode 的端到端一致性
+├── test_roundtrip.py      encode -> file -> decode 的端到端一致性；没有 lab 音频时自己合成 substitute
 ├── perf_check.py          六个配置：payload + 解码样音的哈希基线（perf_manifest.json，跟着仓库走）
 ├── perf_manifest.json     基线本身；--bless 生成，改了 bit 语法就会在这一行里显示出来
 ├── rate_curve.py / audible_sweep.py / hf_audit.py / gainfit_es.py    度量工具
@@ -92,8 +92,9 @@ rsc3_prototype/            后继版本，所有度量都从这里跑
 └── _*.py / *_experiment.py / vector_hits.py    一次性探针或已定论的实验
 
 rsc2_testing_lab/          对照实验与 RSC2 参考实现
-└── 注意：cam.wav / ij.wav / cam15.wav 不在本 checkout 里，
-    依赖它们的测试会 SKIP。这不代表测试通过。
+└── 注意：仓库 ignore 所有 *.wav，cam.wav / ij.wav / cam15.wav 不在本 checkout 里。
+    依赖它们的测试会 SKIP；test_roundtrip.py 现在会自己写一段 6 秒合成信号跑完整套用例，
+    但打印 SUBSTITUTE FIXTURE 并且 exit 1。这都不代表测试通过。
 ```
 
 ## 4. 代码风格与规范 (Code style)

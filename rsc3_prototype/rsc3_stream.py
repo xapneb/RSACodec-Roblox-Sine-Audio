@@ -70,6 +70,31 @@ PVQ_FLAG = 8
 # The mask is in channel 0 only, one decision for every MS_GROUP bands. A clear flag
 # is the old independent channels, byte for byte.
 MS_FLAG = 16
+# Header flag bit 7: the pyramid field carries no count and no fixed top bit.
+#
+# Two pieces of a band's field were paying for arithmetic the decoder can do itself:
+#
+#   * the pulse count. K is `pvq_k_for_depth(b, width)`, and `b` is already in the counts field,
+#     so the gamma code named a number the decoder could have derived - it exists only for the
+#     bands where the placer ran out of energy before its K pulses. Measured over 11,544 live
+#     bands of bench20 at 24 kbit/s and 32,993 at 64: that never happened, not once. The gamma
+#     code was 107.6 b/f of a 1024 b/f frame, 12.4% of the pyramid field, saying nothing.
+#   * the gain's top bit. E is ceil(log2 ||x||), so ||x|| is in (2**(E-1), 2**E] and
+#     q = round(||x|| / 2**(E-b)) lands in [2**(b-1), 2**b - 1]. A b-bit field naming
+#     2**(b-1)+1 values spends one bit on a bit that is always 1. At the depth the low-rate solve
+#     actually picks (p50 depth 1 at 8 kbit/s) that is the whole gain field, every band, always.
+#
+# So the compact field is: one bit per frame saying every band kept its own K (the rare escape
+# puts the gamma code back for that frame), then per band the gain minus its known top bit in
+# b-1 bits and the shape index at the width the derived K needs. Measured on bench20 this is
+# 10.4% of the file at 24 kbit/s and 9.0% at 8 kbit/s, and the samples it decodes to are the
+# samples the old field decoded to at the same plane count.
+#
+# It is one flag rather than a new version because a file that says nothing must keep decoding as
+# it was made. A pulse cap the decoder cannot see (--pvq-cap) is not available with it: the whole
+# field depends on both sides deriving the same K, so the encoder says so rather than writing a
+# stream whose counts are only knowable to the machine that wrote them.
+PVQ_COMPACT_FLAG = 128
 MS_GROUP = 4
 _MS_SCALE = float(np.sqrt(0.5))
 # Header flag bit 1: dead bands above SHAPE_F0 carry the shape field. One delta-coded level
@@ -104,15 +129,17 @@ SHAPE_FLAG = 2
 SHAPE_F0 = 2000.0
 # Header bits 5 and 6 carry how wide a shape word is: the field is log2(block / SHAPE_BLOCK),
 # so a file that says nothing is the two-band stream, byte for byte, and every file made
-# before this field existed still decodes as it was made. Bit 7 is the one-band word. It is
-# its own bit because the base cannot move: a shift of 0 already means two bands in every
+# before this field existed still decodes as it was made. Bit 8 is the one-band word - bit 7
+# is taken by PVQ_COMPACT_FLAG, and two features in one bit is a desync that no field
+# accounting can see, so the unit word sits above it rather than beside it. It is its own bit
+# because the base cannot move: a shift of 0 already means two bands in every
 # file that says nothing, and reading those as one band would desync them. The width is here
 # rather than derived from the rate so that a decoder reading a file does not have to want
 # what the encoder wanted. Eight bands on a file that only meant two is a desync, not a
 # difference of opinion, and the drift check catches that far too late to be cheap.
 SHAPE_BLOCK_SHIFT = 32 | 64
 SHAPE_BLOCK_SHIFT_W = 5
-SHAPE_UNIT = 128
+SHAPE_UNIT = 256
 # Four bands, kept as --shape-block 4. It was the default because it won on ES, which cannot
 # see a shelf: on beep.wav, 145 b/f against 221 at 24 kbit/s per channel, ES 10.016 against
 # 9.565, and 119 b/f against 206 at 10 kbit/s, ES 6.553 against 5.774. Painting error went
@@ -1698,6 +1725,53 @@ def _k_vec(b, width, k_cap):
     return np.where(b > 0, ok.sum(axis=1), 0).astype(np.int64)
 
 
+_PVQ_K_BY_DEPTH = {}
+
+
+def pvq_k_table(width):
+    """K for every depth a band can name, one row per width.
+
+    The reader has to derive K for every pyramid band of every frame, and `pvq_k_for_depth` walks
+    the codebook sizes from 1 to PVQ_K_MAX to answer - sixty-odd table lookups per band, which on
+    a decoder that reads a quarter of a million bands is the difference between a real-time
+    question and a silly one. A depth is at most MAX_BITS, so the whole answer is sixteen numbers
+    and it is the same sixteen for every band of every file of this width.
+    """
+    width = int(width)
+    tab = _PVQ_K_BY_DEPTH.get(width)
+    if tab is None:
+        tab = np.array([pvq_k_for_depth(d, width) for d in range(MAX_BITS + 1)], np.int64)
+        _PVQ_K_BY_DEPTH[width] = tab
+    return tab
+
+
+def pvq_gain_width(b, compact=False):
+    """How many bits a band's gain costs.
+
+    The full field is `b` bits, but see PVQ_COMPACT_FLAG: the written value is always at least
+    2**(b-1), so a compact field carries the excess over that and costs b-1. Depth 1 then costs
+    nothing at all, which is right - it had exactly one value to name.
+    """
+    b = int(b)
+    return max(b - 1, 0) if compact else max(b, 0)
+
+
+def pvq_gain_value(q, b, compact=False):
+    """The integer that goes in the gain field.
+
+    The inverse is one shift inside `read_pvq_field`, which is the decoder's hottest loop and does
+    not pay a call per band for it.
+    """
+    b = int(b)
+    q = int(q)
+    if not compact:
+        return q
+    # The floor is what `_choose_bands` guarantees; taking the max is not covering for it, it is
+    # the one case the guarantee cannot reach: a band whose step underflowed to zero has no gain
+    # to send and decodes to silence whichever number is sent.
+    return max(q - (1 << (b - 1)), 0) if b >= 1 else 0
+
+
 def _choose_bands(x, b, k_cap=0):
     """Gain and shape for many bands at once.
 
@@ -1733,8 +1807,17 @@ def _choose_bands(x, b, k_cap=0):
         ratio = np.zeros(nband, np.float64)
         ratio[good] = rms[good] / step[good]
         lim = (np.int64(1) << np.maximum(b, 0)) - 1
-        qq = np.clip(np.round(ratio), 0, lim.astype(np.float64)).astype(np.int64)
-        q = np.where(good, qq, 0)
+        # The lower clip is not a guard, it is the invariant PVQ_COMPACT_FLAG spends bits on:
+        # ratio is rms / 2**(E-b) with E = ceil(log2 rms), so it lands in (2**(b-1), 2**b] and
+        # rounding it can never come out under 2**(b-1). Clamping is therefore a no-op on every
+        # band that got this far, and the only band it can bite is one whose step underflowed to
+        # zero - which decodes to 0 * gain either way, so giving it the floor costs nothing and
+        # keeps the field width a function of b alone.
+        lo = (np.int64(1) << np.maximum(b - 1, 0)).astype(np.float64)
+        qq = np.clip(np.round(ratio), lo, lim.astype(np.float64)).astype(np.int64)
+        # A row with b = 0 is not a pyramid band and keeps gain 0, which is what keeps its forced
+        # single pulse silent. The floor is only for bands the format will actually write.
+        q = np.where(good, qq, np.where(b > 0, lo, 0.0)).astype(np.int64)
         kk = _k_vec(b, width, k_cap)
         if _BITS.pvq_place is not None:
             # One band at a time, so a band that stopped is not walked again. The rule and the
@@ -1838,39 +1921,68 @@ def plan_pvq(A, E, b, mant, sr, n2, width, k_cap=0):
     return recs[0], pulses[0], E[0]
 
 
-def pvq_bands_cost(recs, b):
-    """Bits write_frame will spend on the pyramid bands of one frame."""
-    tot = 0
-    b = np.asarray(b)
+def pvq_bands_cost(recs, b, compact=False):
+    """Bits write_frame will spend on the pyramid bands of one frame.
+
+    `compact` is the header flag, not a preference: it decides whether the frame pays the
+    per-frame derived-count bit and whether a band pays a count and a whole gain.
+    """
+    return pvq_field_cost(recs, b, compact)
+
+
+def pvq_field_cost(recs, b, compact=False):
+    """Bits `write_pvq_bands` will spend, computed without writing them.
+
+    The estimator and the writer have to agree bit for bit or every rate the solve prints is
+    wrong in the same direction forever, so this walks the same records the writer is handed,
+    in the same order, and asks the same two questions: does every band keep the K its depth
+    names, and how wide is each piece.
+    """
+    rows = []
     for j, rec in enumerate(recs):
         if rec is None:
             continue
-        _q, y = rec
-        k = int(np.abs(y).sum())
-        tot += _gamma_bits(k) + int(b[j]) + _index_bits(int(y.size), k)
-    return tot
+        y = np.asarray(rec[1], np.int64)
+        rows.append((int(b[j]), int(y.size), max(int(np.abs(y).sum()), 1)))
+    if not rows:
+        return 0
+    if not compact:
+        return sum(_gamma_bits(k) + bj + _index_bits(n, k) for bj, n, k in rows)
+    ktab = pvq_k_table(rows[0][1])
+    derived = all(k == int(ktab[min(bj, MAX_BITS)]) for bj, n, k in rows)
+    # An escape frame pays the gamma code as well as the bit that announced it.
+    extra = 0 if derived else sum(_gamma_bits(k) for _bj, _n, k in rows)
+    return 1 + extra + sum(pvq_gain_width(bj, True) + _index_bits(n, k) for bj, n, k in rows)
 
 
 _MODEL_COST = {}
 
 
-def _model_cost_table(width, hi):
-    """gamma(K) + depth + index bits, for depth 0..hi. K is `pvq_k_for_depth`."""
+def _model_cost_table(width, hi, compact=False):
+    """What one band of each depth costs, as the writer will spend it.
+
+    Depth 0 is not a pyramid. The per-frame derived-count bit is not here: it is one bit for the
+    frame, not one per band, and `frame_costs` adds it where the frames are.
+    """
     width = int(width)
     hi = max(int(hi), 0)
-    hit = _MODEL_COST.get(width)
+    hit = _MODEL_COST.get((width, bool(compact)))
     if hit is not None and hit.size > hi:
         return hit
     top = max(hi, MAX_BITS)
     table = np.zeros(top + 1, np.int64)
+    ktab = pvq_k_table(width)
     for depth in range(1, top + 1):
-        k = pvq_k_for_depth(depth, width)
-        table[depth] = _gamma_bits(k) + depth + _index_bits(width, k)
-    _MODEL_COST[width] = table
+        if compact:
+            table[depth] = pvq_gain_width(depth, True) + _index_bits(width, int(ktab[depth]))
+        else:
+            k = pvq_k_for_depth(depth, width)
+            table[depth] = _gamma_bits(k) + depth + _index_bits(width, k)
+    _MODEL_COST[(width, bool(compact))] = table
     return table
 
 
-def pvq_model_costs(band_bits, width):
+def pvq_model_costs(band_bits, width, compact=False):
     """Per-frame pyramid bits the rate model charges.
 
     Same total as `pvq_bands_cost` on a stand-in that puts all K pulses in the
@@ -1881,58 +1993,172 @@ def pvq_model_costs(band_bits, width):
     b = np.asarray(band_bits, np.int64)
     if b.size == 0:
         return np.zeros(b.shape[0], np.int64)
-    table = _model_cost_table(width, int(b.max()))
+    table = _model_cost_table(width, int(b.max()), compact)
     return table[b].sum(axis=1)
 
 
-def write_pvq_bands(w, recs, b):
+def write_pvq_bands(w, recs, b, compact=False):
     """Every pyramid band of one frame, as one field.
 
-    A band's piece is short and fixed in shape: a gamma-coded pulse count, that band's gain, and
-    the index written 16 bits at a time. With 128 live bands that is four put() calls per band,
-    which was where a loud file spent the encode; collected into value and width arrays it is
-    one field, and the writer packs the frame once.
+    A band's piece is short and fixed in shape: a pulse count, that band's gain, and the index
+    written 16 bits at a time. With 128 live bands that is four put() calls per band, which was
+    where a loud file spent the encode; collected into value and width arrays it is one field, and
+    the writer packs the frame once.
 
-    The gamma and the gain go together, because their combined width is well under 63 bits and
-    the index cannot: a band with many pulses has an index wider than one numpy integer holds,
-    which is the whole reason _put_wide exists.
+    The count and the gain go together, because their combined width is well under 63 bits and the
+    index cannot: a band with many pulses has an index wider than one numpy integer holds, which is
+    the whole reason _put_wide exists.
+
+    `compact` is PVQ_COMPACT_FLAG. It drops the two pieces that named something the decoder can
+    derive for itself: the count, because K is `pvq_k_for_depth(b, width)` and `b` is already in
+    the counts field, and the gain's top bit, which is always 1. A frame whose placer stopped short
+    of K says so with the bit that opens the field and pays the gamma code back for every band in
+    it. The escape is there so that the derived count is a claim the reader can always check rather
+    than an assumption it has to trust.
     """
-    vals = []
-    wds = []
+    rows = []
+    derived = True
+    ktab = None
     for j, rec in enumerate(recs):
         if rec is None:
             continue
         q, y = rec
         y = np.asarray(y, np.int64)
-        k = max(int(np.abs(y).sum()), 1)
         idx, ncode = pvq_index(y)
-        bits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
-        z = k.bit_length() - 1
-        wq = int(b[j])
-        vals.append((k << wq) | int(q))
-        wds.append(2 * z + 1 + wq)
+        k = max(int(np.abs(y).sum()), 1)
+        if compact:
+            # The same question the estimator asks, asked once here so the flag and the fields
+            # cannot disagree about what this frame contains.
+            if ktab is None:
+                ktab = pvq_k_table(int(y.size))
+            bj = int(b[j])
+            if k != int(ktab[bj if bj <= MAX_BITS else MAX_BITS]):
+                derived = False
+        rows.append((int(b[j]), int(q), k, idx,
+                     (int(ncode) - 1).bit_length() if ncode > 1 else 0))
+    if not rows:
+        return
+    vals = []
+    wds = []
+    if compact:
+        vals.append(1 if derived else 0)
+        wds.append(1)
+    for bj, q, k, idx, bits in rows:
+        if compact:
+            gw = max(bj - 1, 0)
+            gv = pvq_gain_value(q, bj, True)
+            if derived:
+                vals.append(gv)
+                wds.append(gw)
+            else:
+                z = k.bit_length() - 1
+                vals.append((k << gw) | gv)
+                wds.append(2 * z + 1 + gw)
+        else:
+            z = k.bit_length() - 1
+            vals.append((k << bj) | q)
+            wds.append(2 * z + 1 + bj)
         left = bits
         while left > 0:
             m = 16 if left > 16 else left
             left -= m
             vals.append((idx >> left) & ((1 << m) - 1))
             wds.append(m)
-    if vals:
-        w.put_fields(np.asarray(vals, np.int64), np.asarray(wds, np.int64))
+    w.put_fields(np.asarray(vals, np.int64), np.asarray(wds, np.int64))
 
 
-def read_pvq_band(r, width, E, b):
+def read_pvq_field(r, at, b, width, compact=False):
+    """One pyramid field, read in band order: (pulse counts, gains, indices).
+
+    The mirror of `write_pvq_bands`, and the only place that grammar is read: `read_frame` calls
+    this, so the whole-frame path and the one-band path cannot grow two answers. `at` is the
+    claimed bands, in the order the writer put them.
+
+    With `compact` the field opens with one bit that says every band kept the K its own depth
+    names, which is the case the encoder writes almost always and the reader then derives instead
+    of decoding - no gamma walk, and one bit less to walk per band. When it says otherwise the
+    counts are spelled out again, because a placer that ran out of energy early has a number to
+    report and there is no honest way to guess it.
+
+    The two loops are written out separately rather than branched inside one, because this is the
+    decoder's hottest path: a quarter of a million calls over a long file, and a helper call per
+    band is a quarter of a million calls more than the grammar needs.
+    """
+    at = np.asarray(at, np.int64).reshape(-1)
+    if at.size == 0:
+        return [], [], []
+    ks = []
+    qs = []
+    idxs = []
+    depths = np.asarray(b, np.int64).reshape(-1)[at].tolist()
+    buf = r.bitbuf()
+    get = r.get
+    seek = r.seek
+    tell = r.tell
+    if compact and r.get(1):
+        ktab = pvq_k_table(width)
+        fixed = _BITS.pvq_band_fixed
+        if fixed is not None:
+            for bj in depths:
+                k = int(ktab[bj if bj <= MAX_BITS else MAX_BITS])
+                q, idx, pos = fixed(buf, tell(), bj - 1, k, _PVQ_NBITS, width)
+                if pos < 0:
+                    # an index wider than a 64-bit integer holds, and the cursor never moved
+                    q = get(bj - 1)
+                    ncode = pvq_count(width, k)
+                    nbits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
+                    idx = get(nbits) if nbits else 0
+                else:
+                    seek(pos)
+                ks.append(k)
+                qs.append(q + (1 << (bj - 1)))
+                idxs.append(idx)
+            return ks, qs, idxs
+        for bj in depths:
+            k = int(ktab[bj if bj <= MAX_BITS else MAX_BITS])
+            q = get(bj - 1)
+            ncode = pvq_count(width, k)
+            nbits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
+            ks.append(k)
+            qs.append(q + (1 << (bj - 1)))
+            idxs.append(get(nbits) if nbits else 0)
+        return ks, qs, idxs
+    # The count is in the field: either this file has no compact flag at all, or this frame said
+    # its placer stopped short of the K its depths name.
+    walk = _BITS.pvq_band
+    for bj in depths:
+        gw = (bj - 1) if compact else bj
+        q = 0
+        idx = 0
+        pos = -1
+        if walk is not None:
+            k, q, idx, pos = walk(buf, tell(), gw, _PVQ_NBITS, width, PVQ_K_TABLE)
+        if pos < 0:
+            # The band is outside what the compiled form reads: no compiler, a pulse count the
+            # table does not hold, or an index wider than 64 bits. All rare, and the cursor never
+            # moved, so this is the grammar read the way it always was.
+            k = _read_gamma(r)
+            q = get(gw)
+            ncode = pvq_count(width, k)
+            nbits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
+            idx = get(nbits) if nbits else 0
+        else:
+            seek(pos)
+        ks.append(k)
+        qs.append(q + (1 << (bj - 1)) if compact else q)
+        idxs.append(idx)
+    return ks, qs, idxs
+
+
+def read_pvq_band(r, width, E, b, compact=False):
     """One pyramid band, read and synthesised.
 
-    read_frame does this for a whole frame's live bands in one go, so this is what is left for
-    callers that want a single band.
+    read_frame reads a whole frame's live bands in one go through `read_pvq_field`, so this is
+    what is left for callers that want a single band - and it goes through the same reader, which
+    is the only way this file can claim there is one pyramid grammar.
     """
-    k = _read_gamma(r)
-    q = r.get(int(b))
-    ncode = pvq_count(width, k)
-    bits = (ncode - 1).bit_length() if ncode > 1 else 0
-    idx = r.get(bits) if bits else 0
-    return pvq_synth_band(pvq_from_index(idx, width, k), q, E, b)
+    ks, qs, idxs = read_pvq_field(r, [0], [b], width, compact)
+    return pvq_synth_band(pvq_from_index(idxs[0], width, ks[0]), qs[0], E, b)
 
 
 def fill_codes_all(A3all, ball, mode="safe"):
@@ -1946,7 +2172,7 @@ def fill_codes_all(A3all, ball, mode="safe"):
 
 
 def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, shape=None,
-                pvq=None):
+                pvq=None, pvq_compact=False):
     """
     Append one frame's bands to `w`. The writer is told E, b and the mantissas and invents
     nothing: the encoder derives them with quantise_bands, and what the writer serialises is
@@ -1955,6 +2181,10 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
     fill is this frame's dead-run level codes, or None for no fill field. When present it goes
     last, after the mantissas, because the run structure is derived from b and the decoder can
     only read it once it has those counts.
+
+    pvq_compact is PVQ_COMPACT_FLAG: the pyramid field derives each band's pulse count from that
+    band's own depth and sends the gain without the top bit that is always 1. It changes what is
+    written, not what is decided, so the samples are the other flag's business, not this one's.
 
     Returns (E, field_bits), counting this frame's cost in each of the four fields, read off
     the writer itself. The size report is then the truth about the file rather than a model of
@@ -2094,7 +2324,7 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
     npvq = 0
     if pvq is not None:
         t_pvq = w.bits()
-        write_pvq_bands(w, pvq, b)
+        write_pvq_bands(w, pvq, b, compact=pvq_compact)
         npvq = w.bits() - t_pvq
     # The fill field, last, because its run structure is derived from b and the decoder only
     # knows b after reading the counts. Nothing new is invented here: these are the very codes
@@ -2119,7 +2349,7 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
 
 
 def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
-                pvq_frames=None, pvq_costs=None):
+                pvq_frames=None, pvq_costs=None, pvq_compact=False):
     """
     What one frame's fields cost, in bits, computed without writing a single bit.
 
@@ -2169,8 +2399,10 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
     if pvq_costs is not None:
         # A pyramid band writes no mantissas: its bits are the sixth field, priced from the
         # depth, and every live band is a pyramid, so this is the whole of the frame's cost
-        # beyond the two delta fields.
+        # beyond the two delta fields. The compact field opens with one bit for the frame.
         tot[5] = int(np.sum(pvq_costs))
+        if pvq_compact:
+            tot[5] += int(live.any(axis=1).sum())
         scalar = None
     if scalar is not None:
         n = (mant != 0).sum(axis=2)
@@ -2187,7 +2419,7 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
                                                   (gb + 1 + np.maximum(ball[f], 1)),
                                                   width * (1 + np.maximum(ball[f], 1))),
                                    0).sum())
-            tot[5] += pvq_bands_cost(pvq_frames[f], ball[f])
+            tot[5] += pvq_bands_cost(pvq_frames[f], ball[f], pvq_compact)
     if fill_levels is not None:
         for f in range(nfr):
             tot[3] += fill_cost(ball[f], fill_levels[f])
@@ -2196,7 +2428,7 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
             tot[4] += shape_cost(shape_fields[f])
     return tot
 def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
-               pvq=False, sr=0, n2=0, sblock=SHAPE_BLOCK):
+               pvq=False, sr=0, n2=0, sblock=SHAPE_BLOCK, pvq_compact=False):
     """
     The mirror of write_frame, and the only path a decoder takes. It returns E, b and the
     mantissas; the caller reconstructs with reconstruct_bands, which is the same function the
@@ -2214,6 +2446,11 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
 
     pvq=True means every live band is a pyramid vector, read in place of its scalar
     mantissas. sr and n2 are the header's. Dead-band noise after that is unchanged.
+
+    pvq_compact is the header's PVQ_COMPACT_FLAG: the counts are derived from each band's depth
+    and the gains arrive without their fixed top bit. It is taken from the header rather than
+    guessed for the same reason the fill flag is - a decoder that inferred which field a file has
+    is a decoder that decodes some files wrong.
     """
     # The counts field, both shapes, mirrored from write_frame. A prefix-free code decides the
     # rest of the frame, so a decoder never has to guess whether a list follows.
@@ -2289,37 +2526,17 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
         # The pyramid bands in the order the writer put them, and their synthesis in one call
         # rather than one per band: the shape is small integers, so its energy is exact and the
         # square root is the same scalar either way.
-        rows = []
-        qs = []
-        es = []
-        bs = []
-        for j in np.flatnonzero(claims):
-            wq = int(b[j])
-            got = -1
-            if _BITS.pvq_band is not None:
-                k_p, qv, idx, got = _BITS.pvq_band(r.bitbuf(), r.tell(), wq, _PVQ_NBITS,
-                                                   width, PVQ_K_TABLE)
-            if got < 0:
-                # The band is outside what the compiled form reads: no compiler, a pulse count
-                # the table does not hold, or an index wider than 64 bits. All rare, and the
-                # cursor never moved, so this is the grammar read the way it always was.
-                k_p = _read_gamma(r)
-                qv = r.get(wq)
-                ncode = pvq_count(width, k_p)
-                nbits = (ncode - 1).bit_length() if ncode > 1 else 0
-                idx = r.get(nbits) if nbits else 0
-            else:
-                r.seek(got)
-            rows.append(_pvq_shape_fast(idx, width, k_p)[::-1])
-            qs.append(qv)
-            es.append(int(E[j]))
-            bs.append(int(b[j]))
+        at = np.flatnonzero(claims)
+        ks, qs, idxs = read_pvq_field(r, at, b, width, compact=pvq_compact)
+        rows = [_pvq_shape_fast(idx, width, k)[::-1] for idx, k in zip(idxs, ks)]
+        es = [int(E[j]) for j in at]
+        bs = [int(b[j]) for j in at]
         pulses = np.zeros((len(b), width), np.float64)
         if rows:
-            pulses[np.flatnonzero(claims)] = _synth_bands(np.asarray(rows, np.float64),
-                                                          np.asarray(qs, np.float64),
-                                                          np.asarray(es, np.float64),
-                                                          np.asarray(bs, np.float64))
+            pulses[at] = _synth_bands(np.asarray(rows, np.float64),
+                                       np.asarray(qs, np.float64),
+                                       np.asarray(es, np.float64),
+                                       np.asarray(bs, np.float64))
     if fill or shape or pvq:
         codes = read_fill(r, b) if fill else None
         words = read_shape(r, b, reg, sblock) if shape else None

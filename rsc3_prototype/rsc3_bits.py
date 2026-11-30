@@ -158,6 +158,32 @@ if HAVE_NUMBA:
 
 
     @njit(cache=True, nogil=True, fastmath=False)
+    def pvq_band_fixed(buf, pos, wq, k, nbits_tab, n):
+        """A pyramid band whose pulse count the reader already knows.
+
+        The compact field (`PVQ_COMPACT_FLAG`) leaves the count out because K is a function of the
+        band's depth, which the counts field already carried. That removes the gamma walk from the
+        decoder's hottest loop, so what is left to read is the gain and the index - and the index
+        still needs the table to say how wide it is, which is the one lookup this cannot skip.
+
+        An index wider than a 64-bit integer would be shifted into a plausible-looking wrong
+        vector here, so it is declined with -1 and the caller reads the band the slow way, with the
+        cursor exactly where it was.
+        """
+        q = 0
+        for _ in range(wq):
+            q = (q << 1) | _bit(buf, buf.size << 3, pos)
+            pos += 1
+        w = nbits_tab[n][k]
+        if w > 62:
+            return 0, 0, -1
+        idx = 0
+        for _ in range(w):
+            idx = (idx << 1) | _bit(buf, buf.size << 3, pos)
+            pos += 1
+        return q, idx, pos
+
+    @njit(cache=True, nogil=True, fastmath=False)
     def pvq_walk(cnt, index, n, k):
         """The point on the pyramid that `index` names, coordinate by coordinate.
 
@@ -271,4 +297,5 @@ else:                                   # pragma: no cover - the path a box with
     gap_decode = None
     pvq_walk = None
     pvq_band = None
+    pvq_band_fixed = None
     pvq_place = None

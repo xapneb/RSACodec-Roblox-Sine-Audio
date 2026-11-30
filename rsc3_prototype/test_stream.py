@@ -10,7 +10,8 @@ optimisation rather than a new codec, so all three of these run on every change:
   2. real audio, both streams, compared against the pre-optimisation reference byte for byte;
   3. the container header, which the two CLIs share and cannot afford to disagree about;
   4. the shape word geometry, which is the only part of the frame that now depends on a header
-     field rather than on arithmetic both sides can do for themselves.
+     field rather than on arithmetic both sides can do for themselves;
+  5. the two CLIs' --help, which is where this codec's usage is actually documented.
 
 The real-audio arms need rsc2_testing_lab, which is not part of this checkout. Those print SKIP
 rather than pass, because a fixture that is quietly missing is how a real regression gets in.
@@ -18,6 +19,7 @@ rather than pass, because a fixture that is quietly missing is how a real regres
 Run:  python test_stream.py
 """
 import os
+import subprocess
 import sys
 import wave
 
@@ -303,6 +305,194 @@ else:
           float(np.abs(enc_x - dec_x).max()) == 0.0,
           f"max diff {float(np.abs(enc_x - dec_x).max()):.1e}")
 
+# 6 ------------------------------------------------------------------ the compact pyramid field
+# Two pieces of a band's field were paid for and carried nothing: the pulse count, which is
+# pvq_k_for_depth(b, width) and both sides can compute from the depth the counts field already
+# sends, and the gain's top bit, which is always 1 because the exponent is that band's own ceil
+# (log2 energy). Four claims, in the order that breaks them:
+#   * the field round-trips, at depths 1 and 5, including a depth-1 band whose gain field is now
+#     zero bits wide - the case where the whole field was one wasted bit;
+#   * the writer's bits are what the estimator charges, which is what every rate the solve prints
+#     is made of;
+#   * a frame whose placer stopped short of K still says so, and still comes back;
+#   * the flag is load-bearing: reading a compact field as the old one does not get the same file.
+W64 = 32            # the width the encoder writes, and the width the shape is a pyramid over
+
+
+def pulses(n, k):
+    """A signed vector of exactly `k` pulses, no cancellations.
+
+    One bin each for the first n, then stacked on bin 0 in its own direction. A pulse dropped
+    against a bin's own sign shrinks it, and then L1 is not k and the count is not the one the
+    field claims to carry - which is fine for a codec and fatal for a test that means to write a
+    derived count.
+    """
+    y = np.zeros(n, np.int64)
+    for i in range(k):
+        if i < n:
+            y[i] = -1 if i % 4 == 3 else 1
+        else:
+            y[0] += 1 if y[0] >= 0 else -1
+    return y
+
+
+b64 = np.zeros(NB, np.int64)
+row = []
+for depth in (1, 5):
+    K = cur.pvq_k_for_depth(depth, W64)
+    b64[len(row)] = depth
+    row.append((int(1 << (depth - 1)) + (3 if depth > 1 else 0), pulses(W64, K)))
+b_two = b64.copy()        # the escape frame below writes its own depths; this row is these bands
+recs64 = [None] * NB
+for jj, rec in enumerate(row):
+    recs64[jj] = rec
+wf = cur.Writer()
+cur.write_pvq_bands(wf, recs64, b64, compact=True)
+written = wf.bits()
+pay = wf.done()
+ks, qs, idxs = cur.read_pvq_field(cur.Reader(pay), np.array([0, 1]), b_two, W64, compact=True)
+want_k = [cur.pvq_k_for_depth(int(d), W64) for d in b_two[:2]]
+same_k = ks == want_k
+same_q = qs == [r[0] for r in row]
+same_y = all(np.array_equal(cur.pvq_from_index(i, W64, k), np.asarray(r[1], np.int64))
+             for i, k, r in zip(idxs, ks, row))
+check("a compact pyramid field round-trips", same_k and same_q and same_y,
+      f"{len(pay)} B, depths 1 and 5, K {want_k}, {written} bits")
+expect = (1 + sum(max(int(d) - 1, 0) + cur._index_bits(W64, k)
+                  for d, k in zip(b_two[:2], want_k)))
+check("  and it costs no count and no fixed top bit", written == expect,
+      f"writer {written}, one flag + gains {int(b64[0]) - 1} and {int(b64[1]) - 1} "
+      f"+ indices, = {expect}")
+wf2 = cur.Writer()
+cur.write_pvq_bands(wf2, recs64, b_two)
+check("  and it is smaller than the field it replaces, same records",
+      wf2.bits() > written,
+      f"{written} bits against {wf2.bits()} for the same two bands")
+# The estimator is the rate solve's only idea of what a frame costs, so it has to be the writer's
+# number exactly - the same claim the shape field is checked on, one field later.
+est = cur.frame_costs(np.zeros((1, NB), np.int64), b_two.reshape(1, -1),
+                      np.zeros((1, NB, W64), np.int64), W64,
+                      pvq_frames=[recs64], pvq_compact=True)
+check("compact pyramid estimator matches the writer", int(est[5]) == int(written),
+      f"estimator {int(est[5])} b vs writer {written} b")
+model = cur.pvq_model_costs(b_two.reshape(1, -1), W64, True)
+check("  and the closed-form model charges what the writer wrote", int(model[0]) + 1 == written,
+      f"model {int(model[0])} + the frame bit vs writer {written} b")
+
+# The escape. A placer that runs out of energy before its K pulses has a number to report, and the
+# format has to be able to hear it: without this case the derived count is an assumption the reader
+# cannot check, and an assumption a corrupt file can satisfy.
+short = [None] * NB
+K5 = cur.pvq_k_for_depth(5, W64)
+y_short = np.zeros(W64, np.int64)
+y_short[3] = K5 - 1
+short[0] = (int(1 << 4) + 2, y_short)
+b_esc = np.zeros(NB, np.int64)
+b_esc[0] = 5
+wf3 = cur.Writer()
+cur.write_pvq_bands(wf3, short, b_esc, compact=True)
+written3 = wf3.bits()
+ks3, qs3, idxs3 = cur.read_pvq_field(cur.Reader(wf3.done()), np.array([0]), b_esc, W64,
+                                     compact=True)
+check("a frame whose placer stopped short still reports its count",
+      ks3 == [K5 - 1] and qs3 == [short[0][0]] and int(y_short.sum()) == K5 - 1,
+      f"K {K5} named, {K5 - 1} placed, {written3} bits, flag paid and escape taken")
+est3 = cur.frame_costs(np.zeros((1, NB), np.int64), b_esc.reshape(1, -1),
+                       np.zeros((1, NB, W64), np.int64), W64,
+                       pvq_frames=[short], pvq_compact=True)
+check("  and the estimator sees the escape too", int(est3[5]) == int(written3),
+      f"estimator {int(est3[5])} b vs writer {written3} b")
+
+# A file that does not say compact is not read as compact, and the other way round. This is the
+# claim the header flag is for: the field is a different size, not a different spelling of it.
+r_old = cur.Reader(wf2.done())
+ks_old, _q_old, _i_old = cur.read_pvq_field(r_old, np.array([0, 1]), b_two, W64, compact=False)
+r_new = cur.Reader(pay)
+ks_wrong, _q_wrong, _i_wrong = cur.read_pvq_field(r_new, np.array([0, 1]), b_two, W64,
+                                                  compact=False)
+check("the flag decides the field, not the reader's taste",
+      ks_old == want_k and ks_wrong != want_k,
+      f"the old field reads {ks_old} and a compact field read as the old one gives {ks_wrong}")
+
+# 6b ----------------------------------------------------------------- both fields on real audio
+# The two checks above are hand-made records, which is what makes them able to name the edges. What
+# they cannot say is that the grammar survives a whole file of bands nobody chose by hand: real
+# coefficients, the allocator's own depths, the placer's own pulse vectors, every frame written twice
+# (once per field) and read back once each. Three claims come out of it: the reader's samples are
+# the writer's samples, the estimator's bits are the writer's bits, and the compact field is the
+# smaller of the two on the same decisions.
+sine6 = os.path.join(HERE, "sine.wav")
+if not os.path.exists(sine6):
+    print("  SKIP  compact pyramid field on real audio: no sine.wav in this checkout")
+else:
+    wv = wave.open(sine6, "rb")
+    sr6 = wv.getframerate()
+    nch6 = wv.getnchannels()
+    raw6 = np.frombuffer(wv.readframes(int(3 * sr6)), np.int16).astype(np.float64)
+    wv.close()
+    x6 = raw6.reshape(-1, nch6)[:, 0] / 32768.0
+    A6 = r3.amplitude(r3.analyse(x6, N2)[0], N2)[:300]
+    nf6 = A6.shape[0]
+    A36 = A6.reshape(nf6, -1, W64)
+    nb6 = A36.shape[1]
+    # The depths come from the allocator on the same 32-bin grid the field is written over, so the
+    # row below is a depth a file would really carry, not one chosen to make the test pass.
+    bits6 = np.clip(r3.allocate(A6, sr6, 96, psycho=True,
+                                edges=r3.band_edges(A6.shape[1], W64))
+                    .reshape(nf6, nb6, W64).max(axis=2).astype(np.int64), 0, 16)
+    E06 = cur.band_exponents(A36)
+    recs6, pulses6, E6 = cur.plan_pvq_frames(A36, E06, bits6, k_cap=0, synth=True)
+    escaped = sum(1 for f in range(nf6) for jj, rec in enumerate(recs6[f])
+                  if rec is not None
+                  and max(int(np.abs(np.asarray(rec[1])).sum()), 1)
+                  != cur.pvq_k_table(W64)[min(int(bits6[f][jj]), cur.MAX_BITS)])
+    kept_bits = kept_len = 0
+    for compact in (False, True):
+        wr = cur.Writer()
+        pe = np.zeros(nb6, np.int64)
+        pb = np.zeros(nb6, np.int64)
+        wbits = 0
+        enc_x = []
+        for f in range(nf6):
+            # A pyramid band writes no mantissas, so the encoder reconstructs from zeros too
+            # (encode_channel hands the same zero array to both sides). Keeping a real mantissa
+            # here would score the difference between two reconstructions rather than the
+            # round trip: the file carries none, and a bin the placer skipped must come back
+            # empty on both sides or the samples are not the same samples.
+            m = np.zeros((nb6, W64), np.int64)
+            E, fld = cur.write_frame(wr, E6[f], bits6[f], m, pe, pb, W64, pvq=recs6[f],
+                                     pvq_compact=compact)
+            wbits += fld[5]
+            enc_x.append(cur.reconstruct_bands(E, bits6[f], m, None, f, W64,
+                                               pulses=pulses6[f]))
+            pe, pb = E, bits6[f]
+        blob6 = wr.done()
+        rd = cur.Reader(blob6)
+        pe = np.zeros(nb6, np.int64)
+        pb = np.zeros(nb6, np.int64)
+        worst = 0.0
+        for f in range(nf6):
+            E, b, m, _c, _wd, pulses = cur.read_frame(rd, pe, pb, W64, pvq=True, sr=sr6, n2=N2,
+                                                      pvq_compact=compact)
+            dec_x = cur.reconstruct_bands(E, b, m, None, f, W64, pulses=pulses)
+            worst = max(worst, float(np.abs(dec_x - enc_x[f]).max()))
+            pe, pb = E, b
+        est_all = int(cur.frame_costs(E6, bits6, np.zeros((nf6, nb6, W64), np.int64), W64,
+                                      pvq_frames=recs6, pvq_compact=compact)[5])
+        name = "a compact" if compact else "an old"
+        check(f"{name} pyramid field on real audio decodes to the samples it was written from",
+              worst == 0.0, f"{nf6} frames, {nb6} bands of {W64} bins, max diff {worst:.1e}")
+        check(f"  and the estimator charges its bits bit for bit",
+              est_all == int(wbits), f"estimator {est_all} b vs writer {int(wbits)} b")
+        if compact:
+            check("  and it is the smaller field on the same decisions",
+                  wbits < kept_bits and len(blob6) < kept_len,
+                  f"{wbits} b against {kept_bits} b   "
+                  f"({(1 - wbits / max(kept_bits, 1)) * 100:.1f}% off the pyramid field, "
+                  f"{escaped} of {nf6} frames took the escape)")
+        else:
+            kept_bits, kept_len = wbits, len(blob6)
+
 # 7 ------------------------------------------------------------------ the compiled walk
 # The decoder has two ways to read the same pyramid band and they must not have two answers. One
 # is a loop over a count table in machine code, the other is the grammar as it was written, and
@@ -356,6 +546,35 @@ else:
     check("the band read agrees bit for bit", bad == 0,
           f"300 bands, wide indices declined to the reference path")
 
+    # The compact band read, which has no count to walk. Same claim as above in a different shape:
+    # the compiled form and the grammar have to land on the same gain, the same index and the same
+    # bit to be standing at, or the field after this band is read at the wrong offset.
+    bad = 0
+    wide_declined = 0
+    for _ in range(300):
+        n = int(rng.choice([8, 16, 32]))
+        depth = int(rng.integers(1, 9))
+        k = int(cur.pvq_k_table(n)[depth])
+        ncode = int(cur.pvq_count(n, k))
+        nbits = (ncode - 1).bit_length() if ncode > 1 else 0
+        idx = random.randrange(ncode) if ncode > 1 else 0
+        gw = depth - 1
+        g = random.randrange(1 << gw) if gw else 0
+        w = cur.Writer()
+        w.put(g, gw)
+        cur._put_wide(w, idx, nbits)
+        pay = w.done()
+        fast = bits.pvq_band_fixed(np.frombuffer(pay, np.uint8), 0, gw, k, cur._PVQ_NBITS, n)
+        rr = cur.Reader(pay)
+        slow = (rr.get(gw), rr.get(nbits) if nbits else 0, rr.tell())
+        if nbits <= 62 and tuple(fast) != slow:
+            bad += 1
+        if nbits > 62:
+            wide_declined += int(fast[2] == -1)     # the wide index has to be declined, not read
+    check("the compact band read agrees bit for bit", bad == 0,
+          f"300 bands at depth 1 to 8, widths {8}/{16}/{32}, "
+          f"{wide_declined} wide indices declined to the reference path")
+
     # and a band that names more pulses than the old ceiling. Both the index and the codebook
     # size leave 64 bits there, which is the case the compiled walk declines and the tables are
     # built to hold, so what has to hold is that the band written is the band that comes back.
@@ -406,6 +625,24 @@ else:
     count32 = cur.pvq_count(n32, 24) == cur._PVQ_TAB[n32][24]
     check("a 32-bin band round-trips", got32 == 24 and count32,
           f"{got32}/24 bands, and the 32-bin count is in the tables")
+
+# The encoder's --help is the entry point - it prints the matching decode command, and it is what
+# the flags are documented in - and argparse pushes every help string through `%`-formatting on the
+# way to the terminal. One unescaped percent in a quoted measurement therefore makes the usage line
+# raise TypeError, which is what a shipped "35.9% of the bins" did for longer than anyone noticed.
+# So the surface gets a check, and it checks that the flags this grammar grew are actually named
+# rather than only that the process exited.
+hp = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_encode.py"), "--help"],
+                    capture_output=True, text=True)
+hd = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_decode.py"), "--help"],
+                    capture_output=True, text=True)
+named = [f for f in ("--pvq", "--pvq-compact", "--no-pvq-compact", "--pvq-cap", "--band-width",
+                     "--shape-block", "--bitrate", "--budget") if f not in hp.stdout]
+check("the encoder's --help renders and names its fields",
+      hp.returncode == 0 and not named,
+      (hp.stderr.strip()[-160:] if hp.returncode else "")
+      + (f", missing from the help: {named}" if named else ""))
+check("the decoder's --help renders", hd.returncode == 0, hd.stderr.strip()[-160:])
 
 print("\n" + ("all checks passed" if not fails else f"{len(fails)} FAILED: {fails}"))
 sys.exit(1 if fails else 0)

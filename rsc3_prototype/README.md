@@ -24,6 +24,10 @@ hf_audit.py             bits / signal / error / audible-error per frequency band
 fill_experiment.py      noise-fill, priced per run of dead bands, at equal bitrate
 vector_hits.py          sparse high-frequency layer, priced combinatorially, at equal bitrate
 fill_audit.py           what does the fill cost, what does it cover, and can the mask see it
+_pack_probe.py          what a pyramid band's bits are actually made of: count, gain, index
+_pack_ab.py             two bit maps through both CLIs, scored off the decoded samples
+_pack_old.py            the pre-PVQ_COMPACT_FLAG files, pinned, still reproducible byte for byte
+_decode_speed.py        per-frame decode cost, split into grammar / reconstruct / synthesise
 hf_birds.py             isolated decoded bins per frame, decoded against source
 psy_audit.py            what the mask model says, against what a blind one says
 transient_audit.py      the failure mode a stationary mask cannot see
@@ -58,6 +62,7 @@ comparison this repo is allowed to publish.
 | Rate, low end | down to 1.2 kbit/s/ch, and there the container is the rate: at 16 b/f (5.5 kbit/s) 37% of the file is scale, counts and fill, and only 63% is mantissas |
 | Rate, working region | 10.4 kbit/s/ch at 40 b/f, 15.0 at 64, 25.1 at 128 |
 | Field cost | b/f at budgets 1 / 16 / 40 / 192: scale 6 / 14 / 21 / 59, counts 13 / 52 / 86 / 159, mantissas 21 / 149 / 304 / 1174, fill 12 / 22 / 32 / 60 |
+| Field cost, pyramid | b/f at 8 / 24 / 64 kbit/s on `bench20` (`--pvq --ms`, the solve's own plane count), counted by `_pack_probe.py`: scale 9.7 / 25.7 / 64.2, counts 7.1 / 39.8 / 88.6, fill 6.1 / 11.8 / 29.0, shape 41.7 / 53.4 / 16.3, and the pyramid field 256 / 871 / 2502 - which is 227 / 737 / 2117 bits of shape index, 4 / 27 / 82 of gain, and **0 of pulse count** (`PVQ_COMPACT_FLAG`). At 24 kbit/s that field is 87% of the file and every live band is a pyramid |
 | Quality | 4.9-10.3 dB gain-fitted ES across that range, measured on the decoded file |
 
 The shape field is **in** the default bit map now (`--fill` turns it on: `args.fill_shape` defaults to
@@ -504,6 +509,114 @@ because an allocation that changes is a different codec and not a faster one:
   pyramid band transmits no mantissas: there is no rounding for it to touch, and the sparsity there
   is the representation rather than a decision. That last part is the reason it was removed rather
   than left on a dial, and it is also where the remaining birdies live.
+
+- **The pyramid field was paying the decoder to be told two numbers it can derive, and it does not
+  any more.** Header flag bit 7 (`PVQ_COMPACT_FLAG`), on by default with `--pvq`, off with
+  `--no-pvq-compact`. Two pieces of every live band's field were pure overhead, and `_pack_probe.py`
+  is what found them by counting a real file's field piece by piece:
+
+  * **The pulse count.** A band's K is `pvq_k_for_depth(b, width)`, and `b` is already in the counts
+    field, so the gamma code named a number the decoder could have computed. It exists only for the
+    bands where the placer ran out of energy before its K pulses. On bench20 (20 s of `moz.wav`,
+    2000-frame window, both channels) that happened **zero times**: 0 of 2,826 bands at 8 kbit/s, 0
+    of 11,544 at 24, 0 of 32,993 at 64. What it cost was 24.9 / 107.6 / 302.9 b/f at those three
+    rates, 8 to 11% of the whole file, inside a field that is itself 80 to 93% of it.
+  * **The gain's top bit.** `E = ceil(log2 ||x||)`, so the band energy is in (2**(E-1), 2**E] and
+    `q = round(||x|| / 2**(E-b))` lands in [2**(b-1), 2**b - 1] after the clamp. A b-bit field naming
+    2**(b-1)+1 values was spending one bit on a bit that is always 1 - measured, 0 gains of 44,537
+    fell under that floor. At the depth the low-rate solve actually picks (p50 depth 1 at 8 kbit/s,
+    2 at 24) that bit is a third to all of the gain field, every band, always.
+
+  So the compact field is one bit per frame - "every band kept the K its depth names", which the
+  escape puts back if it ever is untrue - then per band the gain minus its known top bit in b-1 bits,
+  and the index at the width the derived K needs. **At the same plane count the samples are the same
+  samples and the file is smaller**, which is the claim that makes this packing rather than a new
+  codec, and it is checked through both CLIs on bench20 with the score read off the decoded wav:
+
+  | planes | field | file | kbit/s/ch | fitted ES | decoded samples |
+  |-------:|-------|-----:|----------:|----------:|-----------------|
+  | 4 | old | 37,718 B | 7.54 | 7.03 | `225eaeb69c29df4c` |
+  | 4 | compact | 34,558 B | 6.91 | 7.03 | `225eaeb69c29df4c` |
+  | 27 | old | 173,539 B | 34.71 | 16.03 | `4e28ab28652a208a` |
+  | 27 | compact | 158,821 B | 31.76 | 16.03 | `4e28ab28652a208a` |
+  | 83 | old | 469,553 B | 93.91 | 16.40 | `b15a65953e242d60` |
+  | 83 | compact | 430,427 B | 86.09 | 16.40 | `b15a65953e242d60` |
+
+  8.4%, 8.5% and 8.3% of the file, with the samples identical to the last bit. `perf_manifest.json`
+  says the same thing in its own way: the `b08pvq` row kept `samples 225eaeb69c29df4c` while its
+  payload went 37,718 to 34,558 bytes.
+
+  **At a matched bitrate the rate solve spends what the field stops spending**, and that is where the
+  dB are (`_pack_ab.py`: both CLIs, stereo, gain-fitted ES read off the decoded wav, nothing else
+  moved).
+
+  | file | kbit/s target | old kbit/s → new | fitted ES old → new |
+  |------|--------------:|-----------------:|--------------------:|
+  | `moz` 20 s | 8 | 7.54 → 6.91 | 7.03 → 7.03 (same planes, cheaper) |
+  | `moz` 20 s | 24 | 23.58 → 24.13 | 14.76 → **16.05** |
+  | `moz` 20 s | 64 | 63.49 → 63.83 | 20.64 → 20.73 |
+  | `phone` | 8 | 7.57 → 6.96 | 5.18 → 5.18 (same planes, cheaper) |
+  | `phone` | 24 | 23.81 → 23.44 | 10.96 → **11.82** |
+  | `phone` | 64 | 64.25 → 64.10 | 18.30 → **19.12** |
+  | `sine` (mono) | 24 | 23.52 → 23.70 | 20.98 → 20.98 |
+  | `sine` (mono) | 64 | 63.43 → 62.60 | 20.98 → 20.98 |
+
+  The 8 kbit/s rows are the honest floor of the win: the plane count is an integer, so at a low rate
+  the freed bits often buy nothing but a smaller file at the same sound. Where the count can move, it
+  moves up, and a plane bought with bits that used to describe the last plane is worth 1.3 dB on
+  `moz` and 0.9 dB on `phone`. The `sine.wav` rows are the opposite corner and are written down rather
+  than quietly dropped: that fixture prints 15.68 plain / 20.98 fitted ES at 24 kbit/s and the same
+  two numbers at 64, in both arms, so on a pure tone the pyramid field is not what this ruler is
+  scoring - which is a flat response to budget on one fixture, and by this directory's own rule that
+  is a question to ask `sine.wav`, not a result to quote.
+
+  **What it does not fix:** the pyramid still reconstructs every bin it gave no pulse as exactly zero,
+  which is the sparsity the dither bullet above calls "the representation rather than a decision" and
+  the reason the birdies live there. This change buys the bits back; it does not decide what to spend
+  them on. And the field cannot carry a pulse cap: `pvq_k_for_depth` is the decoder's only route to K,
+  so `--pvq-cap` with the compact flag is refused out loud rather than encoded into a file that only
+  the machine that wrote it can read.
+
+  **Old files are old files.** `_pack_old.py` pins the six payloads from the tree before this flag
+  existed and re-runs every one with `--no-pvq-compact`: all six come back with the same payload hash,
+  byte count, sample hash and frame count. `perf_check.py` keeps a `b24pvqold` row for the same
+  reason, so the older field keeps a line in the manifest rather than only a line in this file.
+  Decoding cost: the same decisions read *faster*, not slower. On bench20 at the plane count both
+  fields pick at 8 kbit/s (budget 4, byte-identical samples), the grammar pass over 470 frames and
+  both channels is 0.674 s for the old field and 0.552 s for the compact one, and the whole decode
+  1.263 s against 1.199 s (`_decode_speed.py`). That is outside this box's spread - two passes over
+  one identical payload read 0.847 and 0.905, so treat anything under about 7% as nothing - which is
+  why 24 kbit/s is reported as indistinguishable rather than as a win: the extra 0.2 s the compact
+  file takes there is the five extra planes the solve bought, not the field. The gamma walk that left
+  the hot loop is one the reader was already declining past depth 2 anyway - at 32 bins an index is
+  55 bits at depth 2 and 85 at depth 3, so both fields have always gone through the reference walk
+  from there on up.
+
+  Getting that number meant fixing `_decode_speed.py`, which said it segmented a decode but had been
+  timing a desync since the fill and the shape landed in the frame: it built its payload in memory and
+  read the frame back with the field list it remembered, three values, so whatever it printed after
+  the first band was the cost of reading a frame it had not written. It now takes every field off the
+  file's own header, the way the decoder does, and refuses to believe its own stopwatch until the
+  reconstruction is not silence. A timing harness that has to be told the grammar is measuring a
+  stream nobody decodes.
+
+  **What this checkout could not prove, said out loud.** `test_roundtrip.py` is the gate that gates
+  shipping, and every wav in this repository is gitignored, so on this machine the lab holds no audio
+  and the gate died on a `FileNotFoundError` having asserted nothing. It now writes a six-second
+  substitute (tones, a swept HF band, level steps, an impulse, decorrelated noise in each ear), runs
+  the whole battery on it, prints `SUBSTITUTE FIXTURE`, and still exits 1 - clean, but incomplete. Two
+  pyramid arms came out of that, `--pvq` and `--pvq --no-pvq-compact` at both 128 and 10 kbit/s,
+  because `--pvq` appeared in no case at all before: nothing outside this directory's own accounting
+  had ever asserted that a pyramid file decodes to the encoder's own coefficients, and
+  `perf_check.py`, which does run both CLIs, can only say a payload changed - never that it is right.
+  On the substitute the pyramid's first 10 kbit/s trip scores 16.16 dB against the old field's 14.29 -
+  a third fixture, same direction, both round-tripping exactly.
+
+  One more thing this pass turned up on the way: `rsc3_encode.py --help` had stopped rendering at all,
+  on a bare percent sign in a help string that quotes "35.9% of the bins" - argparse `%`-formats every
+  help string it prints, so the usage line raised TypeError, and it had been doing that since that
+  number shipped. `--help` is how this directory documents its flags, so it is a check in
+  `test_stream.py` now, and it asserts the flags are named rather than only that the process exited.
 
 - **The format and a Python decoder exist; the Luau one does not.** `rsc3_stream.py` is the
   grammar, `rsc3_decode.py` reads a file with no knowledge of the allocation model, and

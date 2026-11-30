@@ -25,7 +25,7 @@ import rsc3_stream as st
 
 
 def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pvq=False,
-                   progress=None, ms=False, sblock=st.SHAPE_BLOCK):
+                   progress=None, ms=False, sblock=st.SHAPE_BLOCK, pvq_compact=False):
     """
     Rebuild the amplitude-domain coefficients using only what the stream says. The step comes
     from E and b in the file, and the amplitudes come out of reconstruct_bands, which is the
@@ -40,6 +40,11 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
     pvq is the header flag for a pyramid on every live band: the band's energy and
     a shape over all of its bins, in place of the scalar mantissas. Dead bands,
     including shaped noise, are read the same way either way.
+
+    pvq_compact is PVQ_COMPACT_FLAG: the pulse count of each band comes from that band's own
+    depth and the gain arrives without the top bit that is always 1. Read from the header rather
+    than assumed, because a decoder that guesses which fields a file carries guesses wrong about
+    half of them.
 
     progress, when set, is called once per frame. The CLI's status line uses it. Other
     callers leave it unset.
@@ -65,7 +70,8 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
             masks.append(st.read_ms(r, nb))
         if fill or shape or pvq:
             got = st.read_frame(r, prev_E, prev_b, width, fill=fill, shape=shape, reg=reg,
-                                pvq=pvq, sr=sr or 0, n2=n2, sblock=sblock)
+                                pvq=pvq, sr=sr or 0, n2=n2, sblock=sblock,
+                                pvq_compact=pvq_compact)
             if pvq:
                 E, b, mant, codes, words, pulses = got
             elif shape:
@@ -110,6 +116,11 @@ def main():
         raise ValueError(f"header says {h['nch']} channels, found {len(chans)} payloads")
     ms = bool(h["flags"] & st.MS_FLAG)
     sblock = st.shape_block(h["flags"])
+    # The compact pyramid field only means something with a pyramid under it, and a file that
+    # says both is a file somebody packed by hand. Take the pair together rather than trusting
+    # either bit alone.
+    pvq = bool(h["flags"] & st.PVQ_FLAG)
+    pvq_compact = pvq and bool(h["flags"] & st.PVQ_COMPACT_FLAG)
     if ms and h["nch"] != 2:
         raise ValueError(f"mid/side flag is set and the file has {h['nch']} channels")
 
@@ -128,8 +139,8 @@ def main():
             got = decode_channel(p, nfr, n2, h["width"],
                                  fill=bool(h["flags"] & st.FILL_FLAG),
                                  shape=bool(h["flags"] & st.SHAPE_FLAG), sr=h["sr"],
-                                 pvq=bool(h["flags"] & st.PVQ_FLAG),
-                                 progress=bar.step, ms=ms and i == 0, sblock=sblock)
+                                 pvq=pvq, progress=bar.step, ms=ms and i == 0, sblock=sblock,
+                                 pvq_compact=pvq_compact)
             if ms and i == 0:
                 X, mask = got
                 frames.append(X)
@@ -164,6 +175,8 @@ def main():
              if h['flags'] & st.SHAPE_FLAG else "")
           + (", pyramid vectors on every live band"
              if h['flags'] & st.PVQ_FLAG else "")
+          + (", pulse counts and gain top bits derived from the depths"
+             if pvq_compact else "")
           + (", mid/side on the marked bands"
              if h['flags'] & st.MS_FLAG else "")
           + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")

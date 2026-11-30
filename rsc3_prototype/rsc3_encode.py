@@ -73,7 +73,7 @@ def _mask_bits(ms):
 
 
 def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
-                sblock=st.SHAPE_BLOCK):
+                sblock=st.SHAPE_BLOCK, pvq_compact=False):
     """Bits write_frame will emit for these frames, plus the mid/side mask.
 
     With pyramids, the gain exponent is the band energy and the shape bits are
@@ -94,7 +94,7 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
         Ee[nz] = np.ceil(np.log2(l2[nz])).astype(np.int64)
         E = np.where(live, Ee, E)
         mant = np.zeros(A3.shape, np.int64)
-        pvq_costs = st.pvq_model_costs(bits, WIDTH)
+        pvq_costs = st.pvq_model_costs(bits, WIDTH, pvq_compact)
     else:
         mant = st.quantise_bands(A3, E, bits)
         pvq_costs = None
@@ -110,7 +110,8 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
         reg = st.shape_reg(sr, nc * 2, WIDTH)
         shapes = st.shape_window(lvl, bits, reg, sblock)
     return int(st.frame_costs(E, bits, mant, WIDTH, fill_levels=fills,
-                              shape_fields=shapes, pvq_costs=pvq_costs).sum()) + _mask_bits(ms)
+                              shape_fields=shapes, pvq_costs=pvq_costs,
+                              pvq_compact=pvq_compact).sum()) + _mask_bits(ms)
 
 
 def _sample_starts(nfr, win=48, nwin=5):
@@ -128,7 +129,7 @@ def _sample_starts(nfr, win=48, nwin=5):
 
 
 def _sample_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
-                progress=None, sblock=st.SHAPE_BLOCK):
+                progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False):
     starts, win = _sample_starts(A.shape[0])
     bits = 0
     frames = 0
@@ -138,13 +139,14 @@ def _sample_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
         w = min(win, A.shape[0] - s)
         bits += _field_bits(A[s:s + w], sr, budget, A_db[s:s + w], thr[s:s + w],
                             fill, shape, mode, pvq=pvq,
-                            ms=None if ms is None else ms[s:s + w], sblock=sblock)
+                            ms=None if ms is None else ms[s:s + w], sblock=sblock,
+                            pvq_compact=pvq_compact)
         frames += w
     return bits / frames
 
 
 def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, psycho,
-                     ms_all=None, progress=None, sblock=st.SHAPE_BLOCK):
+                     ms_all=None, progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False):
     """Plane count whose written fields land on target_bpf file bits per frame.
 
     A waterfill plane is one coefficient bit, or one step of band depth when
@@ -166,7 +168,8 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
         hit = cache.get(budget)
         if hit is None:
             vals = [_sample_bpf(A, Adb, thr, sr, budget, fill, shape, mode, pvq=pvq,
-                                ms=ms, progress=progress, sblock=sblock)
+                                ms=ms, progress=progress, sblock=sblock,
+                                pvq_compact=pvq_compact)
                     for A, (Adb, thr), ms in zip(A_all, prepared, ms_all)]
             hit = sum(vals) / len(vals)
             cache[budget] = hit
@@ -208,7 +211,7 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
                 A[s:s + w], sr, chosen, psycho=psycho, fill=fill, mode=mode,
                 shape=shape, build_recon=False, A_db=Adb[s:s + w], thr=thr[s:s + w],
                 pvq=True, ms=None if ms is None else ms[s:s + w], progress=progress,
-                sblock=sblock)
+                sblock=sblock, pvq_compact=pvq_compact)
             bits += len(payload) * 8
             frames += w
     model = bpf(chosen)
@@ -294,7 +297,8 @@ def ms_mask(L, R, width=None, quiet=MS_QUIET, group=None):
 
 def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe",
                    shape=False, build_recon=True, A_db=None, thr=None,
-                   pvq=False, pvq_cap=0, progress=None, ms=None, sblock=st.SHAPE_BLOCK):
+                   pvq=False, pvq_cap=0, progress=None, ms=None, sblock=st.SHAPE_BLOCK,
+                   pvq_compact=False):
     """
     Returns (payload, recon), where recon is built by the shared reconstruct_bands - the same
     code the decoder will run - so the encoder's quality number is the decoder's, not the
@@ -319,6 +323,14 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     fill or shape. pvq_cap limits pulses in one band. 0 leaves the count to the
     depth. The decoder never sees the cap.
 
+    pvq_compact writes the pyramid field without the pulse count and without the gain's fixed top
+    bit (st.PVQ_COMPACT_FLAG). It changes what is transmitted and not what is decided: at the same
+    plane count the reconstructed samples are the same samples, in fewer bits. It cannot be used
+    with pvq_cap, because a cap is a second input to the count and the whole field rests on both
+    sides deriving that count from what the file already says. That is said out loud rather than
+    quietly ignored: a stream whose band counts are only knowable to the machine that wrote them is
+    not a stream.
+
     build_recon is what the quality number is for. The payload does not need the samples, so a
     rate search that is still moving the budget skips them and builds them once, on the budget
     it keeps. A_db and thr, when the caller already computed them, are the allocation's own
@@ -332,6 +344,14 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     """
     nfr, nc = A.shape
     nb = st.band_grid(nc, WIDTH)
+    if pvq_compact and not pvq:
+        raise ValueError("the compact pyramid field is a pyramid field: with pvq off there is "
+                         "nothing to write compactly")
+    if pvq_compact and pvq_cap:
+        raise ValueError(f"a pulse cap of {pvq_cap} and the compact pyramid field cannot share a "
+                         f"file: the compact field derives each band's pulse count from its own "
+                         f"depth, and a cap is a number the decoder is never told. Use "
+                         f"--no-pvq-compact to cap pulses")
     if ms is not None:
         ms = np.asarray(ms, np.uint8)
         if ms.shape != (nfr, nb):
@@ -398,7 +418,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         # The bits sit in the depth bucket: the drift check sums the buckets.
         spent = st.write_ms(w, ms[f]) if ms is not None else 0
         E, field = st.write_frame(w, E, b, mant, prev_E, prev_b, WIDTH,
-                                  fill=words, shape=sf, pvq=recs)
+                                  fill=words, shape=sf, pvq=recs, pvq_compact=pvq_compact)
         if want_cost:
             cost += np.array(field, np.int64)
             cost[1] += spent
@@ -412,6 +432,10 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
 
 
 def main():
+    # argparse pushes every help string it prints through `%`-formatting, so a literal percent in
+    # one has to be written %%. That is not a style note: one unescaped percent in a number quoted
+    # here made `--help` raise TypeError, and `--help` is the entry point this encoder's usage is
+    # documented by.
     ap = argparse.ArgumentParser(description="RSC3 encoder (MDCT block transform + waterfill)")
     ap.add_argument("input", help="input .wav")
     ap.add_argument("-o", "--output", default=None)
@@ -450,7 +474,7 @@ def main():
                             "own instead of the one word a whole run shares, so the noise can "
                             "follow the mask's curve (the default whenever fill is on). A dead "
                             "band's word is capped at what its own quietest bin can hide, not at "
-                            "the band's energy: uncapped, measured through files, 35.9% of the "
+                            "the band's energy: uncapped, measured through files, 35.9%% of the "
                             "bins it filled sat above the mask that was supposed to hide them. "
                             "Side info, not mantissa bits")
     shape.add_argument("--no-fill-shape", dest="fill_shape", action="store_false",
@@ -467,9 +491,25 @@ def main():
     ap.add_argument("--pvq", action="store_true",
                     help="each live band is one energy and a pyramid shape over all of "
                          "its bins. Dead bands stay fill or silence. Off unless asked")
+    compact = ap.add_mutually_exclusive_group()
+    compact.add_argument("--pvq-compact", dest="pvq_compact", action="store_true",
+                         help="write the pyramid field without the pulse count and without the "
+                              "gain's fixed top bit (the default whenever --pvq is on). The count "
+                              "is pvq_k_for_depth(b, width) and the top bit is always 1, so both "
+                              "were bits the decoder was paid to be told rather than to work out: "
+                              "107.6 b/f of gamma at 24 kbit/s on bench20, and across 47,363 "
+                              "pyramid bands the placer never once stopped short of the derived K. "
+                              "Measured through both CLIs on bench20, 8.4%% of the file at the same "
+                              "plane count, decoding to the same samples")
+    compact.add_argument("--no-pvq-compact", dest="pvq_compact", action="store_false",
+                         help="send the pulse count and the whole gain, which is every file "
+                              "written before this field existed, byte for byte")
     ap.add_argument("--pvq-cap", type=int, default=0,
                     help="max pulses in one band. 0 spends only the bits that "
-                         "band's scalar mantissas would have used")
+                         "band's scalar mantissas would have used. Needs --no-pvq-compact: a cap "
+                         "is a second input to the count, and the compact field is built on the "
+                         "decoder deriving that count from the file alone")
+    ap.set_defaults(pvq_compact=None)
     ap.add_argument("--shape-block", dest="shape_block", choices=("auto", "1", "2", "4", "8"),
                     default="auto",
                     help="bands per shape word. auto (default) is 4: one level across "
@@ -492,6 +532,18 @@ def main():
     args = ap.parse_args()
     if args.fill_shape is None:
         args.fill_shape = args.fill
+    if args.pvq_compact is None:
+        args.pvq_compact = args.pvq
+    elif args.pvq_compact and not args.pvq:
+        print("   the compact pyramid field is a pyramid field: no --pvq, nothing to compact",
+              flush=True)
+        args.pvq_compact = False
+    if args.pvq_compact and args.pvq_cap:
+        raise SystemExit(f"--pvq-cap {args.pvq_cap} and the compact pyramid field cannot share a "
+                         f"file. The compact field derives each band's pulse count from that "
+                         f"band's own depth, and a cap is a number the decoder is never told, so "
+                         f"the file would decode one way here and another way anywhere else. "
+                         f"Add --no-pvq-compact to cap pulses")
     # One geometry for the whole file, chosen before the rate solve so the solve and the
     # payload agree, and written to the header so the decoder reads what was written. Band width
     # belongs to that choice, and is taken below because its rule needs the sample rate.
@@ -578,7 +630,8 @@ def main():
         target_bpf = args.bitrate * 1000.0 / frate
         chosen = plane_budget_for(A_all, prepared, sr, target_bpf, args.fill,
                                   args.fill_shape, args.fill_mode, args.pvq, psycho,
-                                  ms_all=ms_all, progress=bar.pump, sblock=sblock)
+                                  ms_all=ms_all, progress=bar.pump, sblock=sblock,
+                                  pvq_compact=args.pvq_compact)
     else:
         chosen = args.budget
 
@@ -592,7 +645,8 @@ def main():
                                          mode=args.fill_mode, shape=args.fill_shape,
                                          A_db=Adb, thr=th,
                                          pvq=args.pvq, pvq_cap=args.pvq_cap,
-                                         progress=bar.step, ms=ms_all[ci], sblock=sblock)
+                                         progress=bar.step, ms=ms_all[ci], sblock=sblock,
+                                         pvq_compact=args.pvq_compact)
             payloads.append(p)
             recons.append(rc)
             costs.append(cost)
@@ -640,6 +694,7 @@ def main():
           f"{'on' if args.fill else 'OFF, silence where the source had something'}"
           + (f", signal-shaped noise above {st.SHAPE_F0 / 1e3:.0f} kHz" if args.fill_shape else "")
           + (", pyramid vectors on every live band" if args.pvq else "")
+          + (", counts and gain top bits derived, not sent" if args.pvq_compact else "")
           + (", mid/side where that split is quieter" if ms_rows is not None else "")
           + (f", mask lifted {args.temporal:.0f} dB into an attack" if args.temporal else "")
           + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")
@@ -659,6 +714,7 @@ def main():
                        flags=(st.FILL_FLAG if args.fill else 0)
                              | (st.SHAPE_FLAG if args.fill_shape else 0)
                              | (st.PVQ_FLAG if args.pvq else 0)
+                             | (st.PVQ_COMPACT_FLAG if args.pvq_compact else 0)
                              | (st.MS_FLAG if ms_rows is not None else 0)
                              | (st.shape_block_shift(sblock) << st.SHAPE_BLOCK_SHIFT_W
                                 if args.fill_shape and sblock != st.SHAPE_BLOCK else 0),

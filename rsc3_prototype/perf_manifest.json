@@ -7,9 +7,9 @@
    "--fill",
    "--ms"
   ],
-  "bytes": 37718,
+  "bytes": 34558,
   "frames": 960000,
-  "payload": "efe6efea328f6ee6",
+  "payload": "f2a25c2a7994ffd0",
   "samples": "225eaeb69c29df4c",
   "src": ".perf_cache/bench20.wav"
  },
@@ -20,6 +20,21 @@
    "--pvq",
    "--fill",
    "--ms"
+  ],
+  "bytes": 120642,
+  "frames": 960000,
+  "payload": "09831c15143e932a",
+  "samples": "64186289d1dd6bd0",
+  "src": ".perf_cache/bench20.wav"
+ },
+ "b24pvqold": {
+  "args": [
+   "--bitrate",
+   "24",
+   "--pvq",
+   "--fill",
+   "--ms",
+   "--no-pvq-compact"
   ],
   "bytes": 117876,
   "frames": 960000,
@@ -47,10 +62,10 @@
    "--fill",
    "--ms"
   ],
-  "bytes": 317470,
+  "bytes": 319135,
   "frames": 960000,
-  "payload": "dbc17684084ae238",
-  "samples": "8f85336f0ff93e50",
+  "payload": "7b171f432eae9523",
+  "samples": "720c30ab046af84c",
   "src": ".perf_cache/bench20.wav"
  },
  "s10fine": {
@@ -75,10 +90,10 @@
    "--fill",
    "--ms"
   ],
-  "bytes": 58809,
+  "bytes": 59257,
   "frames": 882000,
-  "payload": "bc164fe61a7da69c",
-  "samples": "f1094349f8bfab55",
+  "payload": "432e6e2dba3e2b32",
+  "samples": "119c9044dafd53d8",
   "src": "sine.wav"
  }
 }

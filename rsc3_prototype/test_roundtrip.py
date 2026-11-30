@@ -15,6 +15,12 @@ number, not an error. So this asserts two things:
 Both a comfortable and a desperate bitrate run here, because the desperate one is where the
 grammar is most stressed and where a wrong field width survives longest.
 
+The fixtures are the lab's 15 s cuts, cut from the long files on demand. Every wav in this repository
+is gitignored, so on a clone where the lab holds no audio this writes its own six-second stereo
+fixture - tones, a swept HF band, level steps, an impulse, decorrelated noise - and says so in the
+output and exits 1 anyway. A round trip on a substitute beats a traceback, but it does not get to
+call itself the lab's.
+
 Run:  python test_roundtrip.py
 """
 import os
@@ -41,6 +47,12 @@ def run(*a):
     return p.stdout
 
 
+def lab(src):
+    """A fixture is either one of the lab's wavs or, when this checkout does not have them, the
+    substitute file this script wrote for itself - which is an absolute path in here."""
+    return src if os.path.isabs(src) else os.path.join(LAB, src)
+
+
 def read_wav(p):
     w = wave.open(p, "rb")
     sr = w.getframerate()
@@ -60,10 +72,13 @@ def es(y, x, n2, sr):
     return 10 * np.log10(float(np.mean(a ** 2)) / max(float(np.mean((a - b) ** 2)), 1e-300))
 
 
-def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
+def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
+    # The fixture list's short name is what goes in a failure message; `src` is a path, and on a
+    # clone with no lab it is a long absolute one.
+    label = name if name is not None else src
     tmp = f"_rt_{kbps}{tag}.rsc3"
     wav = f"_rt_{kbps}{tag}.wav"
-    out = run(os.path.join(".", "rsc3_encode.py"), os.path.join(LAB, src), "-o", tmp,
+    out = run(os.path.join(".", "rsc3_encode.py"), lab(src), "-o", tmp,
               "--bitrate", str(kbps), *extra)
     # The encoder's own ES, matched as a number rather than carved out of the text. The old form
     # was out.split("ES ") and the first chunk that contained "dB", which worked right up until
@@ -81,7 +96,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     rate = re.search(r"^\s*([\d.]+)\s+kbit/s per channel", out, re.M)
     enc_kbps = float(rate.group(1)) if rate else 0.0
     run(os.path.join(".", "rsc3_decode.py"), tmp, "-o", wav)
-    x, sr = read_wav(os.path.join(LAB, src))
+    x, sr = read_wav(lab(src))
     y, _ = read_wav(wav)
     n = min(len(x), len(y))
     dec_es = es(y[:n], x[:n], n2, sr)
@@ -133,11 +148,11 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     mask = None
     if ms:
         if nch_x != 2:
-            FAILS.append(f"{src}@{kbps}: mid/side flag on {nch_x} channels")
+            FAILS.append(f"{label}@{kbps}: mid/side flag on {nch_x} channels")
         else:
             mask = enc.ms_mask(As[0], As[1], width)
             if not np.any(mask):
-                FAILS.append(f"{src}@{kbps}: mid/side flag set with an empty mask")
+                FAILS.append(f"{label}@{kbps}: mid/side flag set with an empty mask")
                 mask = None
             else:
                 As[0], As[1] = st.ms_rotate(As[0], As[1], mask, width)
@@ -157,7 +172,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
         decs.append(X)
     if mask is not None and got_mask is not None:
         if got_mask.shape != mask.shape or not np.array_equal(got_mask, mask):
-            FAILS.append(f"{src}@{kbps}: mid/side mask did not survive the payload")
+            FAILS.append(f"{label}@{kbps}: mid/side mask did not survive the payload")
         recons[0], recons[1] = st.ms_unrotate(recons[0], recons[1], mask, width)
         decs[0], decs[1] = st.ms_unrotate(decs[0], decs[1], got_mask, width)
     enc_stack, q_stack = [], []
@@ -165,14 +180,14 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
         y_enc = r3.synthesise(recons[c] * (n2 / 4.0), n2, n_samp)
         y_dec = r3.synthesise(decs[c] * (n2 / 4.0), n2, n_samp)
         if float(np.abs(y_enc - y_dec).max()) != 0.0:
-            FAILS.append(f"{src}@{kbps} ch{c}: decoded coefficients differ by "
+            FAILS.append(f"{label}@{kbps} ch{c}: decoded coefficients differ by "
                          f"{float(np.abs(y_enc - y_dec).max()):.3e}")
         # The file is the reconstruction times the playback gain, then rounded. The gain is
         # 1 unless the synthesis crossed the ceiling, and the wav has to follow it or a hot
         # file looks like a broken decoder.
         q = np.clip(np.round(y_enc * gain * 32767.0), -32768.0, 32767.0) / 32768.0
         if not np.array_equal(np.round(y[:n_samp, c] * 32768.0), np.round(q * 32768.0)):
-            FAILS.append(f"{src}@{kbps} ch{c}: wav is not the rounded reconstruction")
+            FAILS.append(f"{label}@{kbps} ch{c}: wav is not the rounded reconstruction")
         enc_stack.append(y_enc)
         q_stack.append(q)
     # the rounding shift, measured the same pooled way the CLI reports ES. Per-channel numbers
@@ -180,25 +195,25 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag=""):
     enc_es_mine = es(np.stack(enc_stack, axis=1), x, n2, sr)
     rounded_es = es(np.stack(q_stack, axis=1), x, n2, sr)
     shift = rounded_es - enc_es_mine
-    print(f"  {src}  target {kbps} kbit/s{'  ' + tag if tag else ''}   budget {budget} b/f"
+    print(f"  {label}  target {kbps} kbit/s{'  ' + tag if tag else ''}   budget {budget} b/f"
           f"   encoded {enc_kbps:6.2f} kbit/s"
           f"   encoder ES {enc_es:5.2f} dB   decoder ES {dec_es:5.2f} dB")
     print(f"     int16 quantisation alone costs {shift:+.3f} dB of that")
     # The decoded file and the rounded reconstruction must be the same sound, to the last bit.
     # This is what "the decoder works" means; ES is only a description of it.
     if abs(dec_es - rounded_es) > 1e-6:
-        FAILS.append(f"{src}@{kbps}: decoder ES {dec_es:.4f} disagrees with the rounded "
+        FAILS.append(f"{label}@{kbps}: decoder ES {dec_es:.4f} disagrees with the rounded "
                      f"reconstruction {rounded_es:.4f}")
     # The encoder's own printed number is displayed to 0.01 dB, so it can only be checked to
     # 0.01 dB. Asking a 2-decimal report to match a full-precision measurement exactly is how
     # a test ends up with a fudge factor instead of a claim.
     if abs(enc_es - enc_es_mine) > 0.011:
-        FAILS.append(f"{src}@{kbps}: encoder printed ES {enc_es} but its own signal says "
+        FAILS.append(f"{label}@{kbps}: encoder printed ES {enc_es} but its own signal says "
                      f"{enc_es_mine:.4f}")
     if len(y) < len(x) - n2:
-        FAILS.append(f"{src}@{kbps}: decoded {len(y)} < input {len(x)}")
+        FAILS.append(f"{label}@{kbps}: decoded {len(y)} < input {len(x)}")
     if float(np.sqrt(np.mean(y[-6 * n2:] ** 2))) < 1e-9:
-        FAILS.append(f"{src}@{kbps}: decoded output is all zeros")
+        FAILS.append(f"{label}@{kbps}: decoded output is all zeros")
     return enc_es
 
 
@@ -206,13 +221,15 @@ print("rsc3 encode -> decode through the files on disk")
 # The lab holds no audio in git - *.wav is ignored on purpose - so the 15 s fixtures this test
 # runs on are cut from the long files on demand. A fresh clone gets the same test for free;
 # without this it fails on a missing file that was never meant to be committed.
+FIXTURES = []
 for stem in ("cam", "ij"):
     src15 = os.path.join(LAB, stem + "15.wav")
     if os.path.exists(src15):
+        FIXTURES.append((src15, stem + "15"))
         continue
     long = os.path.join(LAB, stem + ".wav")
     if not os.path.exists(long):
-        raise FileNotFoundError(f"neither {stem}15.wav nor {stem}.wav exists in {LAB}")
+        continue
     w = wave.open(long, "rb")
     sr = w.getframerate()
     if w.getnchannels() != 2:
@@ -226,20 +243,62 @@ for stem in ("cam", "ij"):
     o.setframerate(sr)
     o.writeframes(d)
     o.close()
-for src, br in (("cam15.wav", 128), ("cam15.wav", 10), ("ij15.wav", 128), ("ij15.wav", 10)):
-    try:
-        one(src, br)
-    except Exception as e:  # a crash is a failure, not a skip
-        FAILS.append(f"{src}@{br}: {e}")
-        print(f"  {src}  target {br}   *** {str(e)[:200]}")
+    FIXTURES.append((src15, stem + "15"))
+
+# ...and when the lab has no audio at all, which is what a fresh clone looks like, this file used to
+# die on a FileNotFoundError before asserting a single thing. So it writes its own fixture instead:
+# built from the things this codec's paths are actually sensitive to - a stepped level (the rate
+# solve and the fill both track level), tonal lows and mids, a swept HF band (where the fill and the
+# pyramid fight), an impulse (the transient path), uncorrelated noise in each ear (so mid/side has
+# work to do), deterministic off a fixed seed. That is a fixture, not music, and it is not the lab's,
+# so it is named in the output and the run still exits non-zero: coverage that admits what it is
+# standing in for, rather than a red that argues with itself.
+SUBSTITUTE = None
+if not FIXTURES:
+    SUBSTITUTE = os.path.join(HERE, "_rt_substitute.wav")
+    sr = 48000
+    t = np.arange(int(6.0 * sr)) / sr
+    env = 0.5 + 0.5 * (np.floor(t * 2.0) % 2)          # a level step twice a second
+    rng = np.random.default_rng(1)
+    sweep = np.sin(2 * np.pi * (6000 * t + 4000 * t * t / 6.0))
+    click = np.zeros_like(t)
+    n = int(0.004 * sr)
+    for onset in (1.0, 3.5):
+        i = int(onset * sr)
+        click[i:i + n] += np.exp(-np.arange(n) / (0.0008 * sr)) * np.sin(2 * np.pi * 3300
+                                                                        * np.arange(n) / sr)
+    x = np.column_stack([
+        0.50 * np.sin(2 * np.pi * 196.0 * t) * env + 0.25 * np.sin(2 * np.pi * 1320.0 * t)
+        + 0.10 * sweep + 0.02 * rng.standard_normal(t.size) + click,
+        0.40 * np.sin(2 * np.pi * 247.0 * t) * env + 0.30 * np.sin(2 * np.pi * 990.0 * t)
+        + 0.08 * sweep[::-1] + 0.02 * rng.standard_normal(t.size),
+    ])
+    x = x / np.max(np.abs(x)) * 0.95
+    o = wave.open(SUBSTITUTE, "wb")
+    o.setnchannels(2)
+    o.setsampwidth(2)
+    o.setframerate(sr)
+    o.writeframes(np.round(x * 32767.0).astype("<i2").tobytes())
+    o.close()
+    FIXTURES.append((SUBSTITUTE, "synth"))
+    print("  SUBSTITUTE FIXTURE: no cam/ij wav in rsc2_testing_lab, so this ran on a 6 s synthesized"
+          " stereo file. The round trip is real; the coverage is not the lab's.")
+for src, name in FIXTURES:
+    for br in (128, 10):
+        try:
+            one(src, br, name=name)
+        except Exception as e:  # a crash is a failure, not a skip
+            FAILS.append(f"{name}@{br}: {e}")
+            print(f"  {name}  target {br}   *** {str(e)[:200]}")
 # The loud fill levels each run by its own energy and sends no slope, so it writes different
 # words than the default and shares nothing but the field widths. It gets its own round trip for
 # that reason: a bug in how the two modes get written would otherwise only show up as audio.
 try:
-    one("cam15.wav", 10, extra=("--fill-mode", "mean"), mode="mean", tag="-loudfill")
+    one(FIXTURES[0][0], 10, extra=("--fill-mode", "mean"), mode="mean",
+        tag="-loudfill", name=FIXTURES[0][1])
 except Exception as e:
-    FAILS.append(f"cam15.wav@10 loudfill: {e}")
-    print(f"  cam15.wav  target 10 loudfill   *** {str(e)[:200]}")
+    FAILS.append(f"{FIXTURES[0][1]}@10 loudfill: {e}")
+    print(f"  {FIXTURES[0][1]}  target 10 loudfill   *** {str(e)[:200]}")
 # The shape field is a bit map with a header flag of its own, and its decode path runs through
 # read_shape, which nothing else touches. It ships ON by default now, which is why the case that
 # used to test it stopped being evidence: `--fill-shape` printed the same budget and the same ES as
@@ -248,24 +307,24 @@ except Exception as e:
 # path a default file never walks, and the one an older file carries. Same for the fill itself: a
 # file with FILL_FLAG clear writes no fill words, which is a different frame grammar, not a quieter
 # version of the same one.
-for src, br in (("cam15.wav", 10), ("ij15.wav", 10)):
+for src, name in FIXTURES:
     try:
-        one(src, br, extra=("--no-fill-shape",), tag="-noshape")
+        one(src, 10, extra=("--no-fill-shape",), tag="-noshape", name=name)
     except Exception as e:
-        FAILS.append(f"{src}@{br} noshape: {e}")
-        print(f"  {src}  target {br} noshape   *** {str(e)[:200]}")
+        FAILS.append(f"{name}@10 noshape: {e}")
+        print(f"  {name}  target 10 noshape   *** {str(e)[:200]}")
 try:
-    one("cam15.wav", 10, extra=("--no-fill",), tag="-nofill")
+    one(FIXTURES[0][0], 10, extra=("--no-fill",), tag="-nofill", name=FIXTURES[0][1])
 except Exception as e:
-    FAILS.append(f"cam15.wav@10 nofill: {e}")
-    print(f"  cam15.wav  target 10 nofill   *** {str(e)[:200]}")
+    FAILS.append(f"{FIXTURES[0][1]}@10 nofill: {e}")
+    print(f"  {FIXTURES[0][1]}  target 10 nofill   *** {str(e)[:200]}")
 # The flag-clear path has to keep reconstructing with no mask in the payload. Default
 # stereo encodes set the flag, so this one asks for the old channels explicitly.
 try:
-    one("cam15.wav", 128, extra=("--no-ms",), tag="-noms")
+    one(FIXTURES[0][0], 128, extra=("--no-ms",), tag="-noms", name=FIXTURES[0][1])
 except Exception as e:
-    FAILS.append(f"cam15.wav@128 noms: {e}")
-    print(f"  cam15.wav  target 128 noms   *** {str(e)[:200]}")
+    FAILS.append(f"{FIXTURES[0][1]}@128 noms: {e}")
+    print(f"  {FIXTURES[0][1]}  target 128 noms   *** {str(e)[:200]}")
 # Both the band width and the shape word's span became per-file geometry in the header, and every
 # case above only ever exercises whatever auto() happened to pick for these two rates. A width
 # read from the header with the wrong codebook desyncs the frame, so each of the documented A/B
@@ -273,14 +332,30 @@ except Exception as e:
 # through the two CLIs, because those are the files someone will actually compare by ear.
 for extra, tag in ((("--band-width", "16"), "-w16"), (("--shape-block", "2"), "-blk2")):
     try:
-        one("cam15.wav", 10, extra=extra, tag=tag)
+        one(FIXTURES[0][0], 10, extra=extra, tag=tag, name=FIXTURES[0][1])
     except Exception as e:
-        FAILS.append(f"cam15.wav@10 {tag}: {e}")
-        print(f"  cam15.wav  target 10 {tag}   *** {str(e)[:200]}")
+        FAILS.append(f"{FIXTURES[0][1]}@10 {tag}: {e}")
+        print(f"  {FIXTURES[0][1]}  target 10 {tag}   *** {str(e)[:200]}")
+
+# The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
+# appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder
+# does not use by default while the one it does use was only ever covered by test_stream's own
+# accounting. Both arms run now, because PVQ_COMPACT_FLAG turned "which field did I just read"
+# into a per-file question - and the flag-clear arm is the file someone will compare the new one
+# against.
+for extra, tag in (((), "-pvq"), (("--no-pvq-compact",), "-pvqold")):
+    for br in (128, 10):
+        try:
+            one(FIXTURES[0][0], br, extra=("--pvq", *extra), tag=tag, name=FIXTURES[0][1])
+        except Exception as e:
+            FAILS.append(f"{FIXTURES[0][1]}@{br} {tag}: {e}")
+            print(f"  {FIXTURES[0][1]}  target {br} {tag}   *** {str(e)[:200]}")
 
 for f in os.listdir(HERE):
     if f.startswith("_rt_"):
         os.remove(os.path.join(HERE, f))
 
 print("\n" + (f"{len(FAILS)} FAILED\n" + "\n".join(FAILS) if FAILS else "round trip is clean"))
-sys.exit(1 if FAILS else 0)
+if SUBSTITUTE and not FAILS:
+    print("  ...on a substitute fixture, not the lab's: this run is INCOMPLETE, not clean")
+sys.exit(1 if (FAILS or SUBSTITUTE) else 0)
