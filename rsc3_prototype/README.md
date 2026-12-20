@@ -115,7 +115,7 @@ The codec's quality is decided by three numbers and one window:
    `--fill-mode mean`. It is still a sum of linear power, so a band 40 dB down cannot move it,
    and because it charges a filled bin the way it charges a loud one it inherits ES's preference
    for a hole over the noise that covers it. Where the two ratio metrics disagree about the
-   filler, neither is the tiebreak - see the fill table.
+   filler, neither is the tiebreak - see the fill table. It is now a column in `rate_curve.py` too, next to both ES columns, so a curve cannot be quoted without it.
 3. **EAR.** `rsc3_ear.py ref.wav test.wav`. Lower is better, and 0 means the excitation
    patterns match past 1 dB. Each live Glasberg-Moore cam counts once, on short frames,
    with skirts of 10 dB/cam toward higher cams and 25 dB/cam toward lower ones, on the
@@ -444,6 +444,71 @@ trick that costs side info is charged **inside** the budget or the comparison do
   3 dB hot of the source because every hit is given the same magnitude. Shape needs no content to
   exist, so it works on both tracks. Neither is a substitute: a floor is not a position, and positions
   are not a floor.
+
+- **Band width is an ES preference, not a quality one, and EAR disagrees with it.** At a matched
+  24.5 kbit/s per channel, real encodes and real decodes, 15 s of two tracks:
+
+  | track | width | ES (fit) | EAR | worst cam | exposed |
+  |---|--:|--:|--:|--:|--:|
+  | `cat15` | 16 | 28.5 | 0.02 | 0.93 | 1.3% |
+  | `cat15` | 32 | 34.6 | 0.01 | 3.96 | 1.8% |
+  | `cat15` | 64 | 38.6 | 0.01 | 4.86 | 3.0% |
+  | `soup15` | 16 | 13.7 | 1.94 | 19.44 | 15.3% |
+  | `soup15` | 32 | 15.5 | 1.88 | 18.02 | 15.2% |
+  | `soup15` | 64 | 16.6 | 2.06 | 17.44 | 16.8% |
+
+  ES rises 10 dB on `cat15` for the same rate. EAR's mean does not move at all, and the two
+  columns that could show a cost go the other way: `cat15`'s worst cam opens from 0.93 to
+  4.86 dB past the JND, and its exposed share more than doubles. Wide bands buy ES by making
+  every bin in the band pay for its loudest bin, which lands the extra resolution in bins that
+  were already hidden. That is the same artifact the fill table shows from the other direction.
+
+  The default is in this trade-off on purpose, and the name is easy to read backwards.
+  `auto_width` returns `BAND_NARROW` = 64 *bins* below 853 b/f and `BAND_AUTO` = 32 above it, so
+  `--bitrate 16` writes 64-bin bands (32 of them) and `--bitrate 24` writes 32-bin bands (64 of
+  them) - narrow means fewer bands, not smaller bins. It is there because the count field is what
+  the flat grid cannot amortise: the same 15 s of `cat` bills 205.1 b/f of counts at 16 bins, 97.3
+  at 32, 49.3 at 64, and 27.5 at 128, all at budget 1024, so a wide grid at 16 kbit/s is not an
+  aesthetic preference, it is how the side info stays affordable. Under the audible ruler that
+  economy is not free, either: at 16 kbit/s `cat` scores 35.3 dB with 32-bin bands and 34.4 with 64,
+  and `soup` 17.2 against 17.0. So the low-rate default spends about 0.2 to 0.9 dB of audible
+  quality to buy those bits back, which is a fair trade and not a bug, and the 64-bin rows above are
+  what `--bitrate 16` actually writes.
+- **The ES column is flat against rate, which is the same finding as the row above and why the
+  probes now print two rulers.** On `cat`, `uniform16` reports 28.22 dB at 33 kbit/s and 28.22 dB
+  at 129 kbit/s, and `rate_curve.py` shows the shipped file holding 27.91 dB from 28 to 85 kbit/s,
+  while the audible column gains 18 dB across the same span. A ratio metric that cannot tell
+  33 kbit/s from 129 kbit/s is not measuring the file. `_erb_ceiling_probe.py` prints the residual
+  split behind it: above some point a layout's ES is set by the bins it zeroes, not by the bits it
+  spends, so extra budget moves the number zero times and all the motion is in bins under the mask.
+- **ERB-spaced bands are measured, and they are worth a few dB only below about 32 kbit/s.**
+  `_erb_band_probe.py` puts band edges on the codec's own 0.006 ERB-rate axis (`--dz` is the step,
+  `--minw` the floor the advance cannot go below, `--maxw=64` the cap that keeps a band nameable
+  inside the pyramid tables, since `BAND_MAX` is `_PVQ_N` = 64), and the edges come from `sr` and
+  `n2` alone, so the layout costs no side info. Its rate model was checked against a real encode
+  to 1.3% of bits, with ES exact. Matched rate, audible-error dB, higher better, widths
+  16 / 32 / 64 / 128 against ERB at `dz=3`:
+
+  | clip | rate | uniform16 | uniform32 | uniform64 | uniform128 | ERB |
+  |---|--:|--:|--:|--:|--:|--:|
+  | `cat` | 24 kbit/s | 44.4 | 42.7 | 39.8 | 36.1 | **45.8** |
+  | `cat` | 32 kbit/s | 53.0 | 50.2 | 44.0 | 39.3 | 53.1 |
+  | `cat` | 64 kbit/s | **63.1** | 62.0 | 60.0 | 56.0 | 62.0 |
+  | `soup` | 24 kbit/s | 20.8 | **20.9** | 20.4 | 18.7 | 20.7 |
+  | `soup` | 32 kbit/s | **24.0** | 23.7 | 22.9 | 21.2 | 23.2 |
+  | `soup` | 64 kbit/s | **33.5** | 32.3 | 30.2 | 27.7 | 31.1 |
+  | `pix` | 64 kbit/s | **38.0** | 36.5 | 35.3 | 33.9 | 36.0 |
+
+  Measured against the grid that ships at each rate, which is `uniform32` above 853 b/f, ERB gains
+  3.1 dB on `cat` at 24 kbit/s and 2.9 at 32, and loses 0.2 and 0.5 dB on `soup` at the same two
+  rates. Measured against the best grid at any width it wins by 1.4 dB on `cat` at 24 kbit/s,
+  ties it at 32, is 0.2 dB behind on `soup` at 24, and is 1 to 2 dB behind everywhere at 48 and
+  above, where flat 16-bin bands win every clip. The same runs under plain ES rank them the
+  opposite way, monotonically favouring wide bands, and on `pix` that ordering is not monotonic in
+  width at all, which is the tell that it belongs to the ruler and not to the bands.
+
+  Not built, deliberately: no header flag, and nothing about the format moved. The probe is not the
+  container, it measures three clips at 15 s, and nothing was listened to.
 
 ## Speed
 

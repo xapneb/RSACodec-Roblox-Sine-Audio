@@ -74,6 +74,29 @@ def fit_es(x, y, n2):
             num)
 
 
+def audible_db(A_db, res, sr, nf):
+    """The ruler that cannot be paid off by putting noise under the mask.
+
+    Error is analysed from the residual, so it includes everything the container does, fill and
+    shape included, and it is compared against the mask of the ORIGINAL. `nf` trims the frames
+    both spectra have. Reported as relative dB - signal power over audible error, higher better -
+    so the column reads next to ES instead of on its own absolute scale.
+
+    This exists because plain ES is gameable by band geometry: a wide band can charge every bin
+    its loudest bin's depth, and land the extra noise in bins nobody can hear. ES counts that as
+    quality; it is not. Both are printed now, so the argument has to happen in the open.
+
+    Returns (audible_error_power, signal_power) rather than a dB figure, because a curve pools
+    channels, and dB does not add.
+    """
+    E = r3.amplitude(r3.analyse(res, N2)[0], N2) ** 2
+    thr = r3.threshold_dbfs(A_db, sr, E.shape[1], psycho=True)
+    sl = slice(3, min(int(E.shape[0]), int(A_db.shape[0]), int(nf)) - 1)
+    aud = float(np.maximum(0.0, E[sl] - 10.0 ** (0.1 * thr[sl])).sum())
+    sig = float((10.0 ** (0.1 * A_db[sl])).sum())
+    return aud, sig
+
+
 def curve(x, sr, budgets, fill=True, mode="safe"):
     """Every budget measured through the container, which is the only thing worth quoting.
     `fill` is an argument for the same reason it is one in the encoder: the shipping default
@@ -82,13 +105,18 @@ def curve(x, sr, budgets, fill=True, mode="safe"):
     nfr = r3.amplitude(r3.analyse(x[:, 0], N2)[0], N2).shape[0]
     rows = []
     A_all = [r3.amplitude(r3.analyse(x[:, c], N2)[0], N2) for c in range(x.shape[1])]
+    A_db_all = [20.0 * np.log10(np.maximum(np.abs(a), 1e-30)) for a in A_all]
     for b in budgets:
         bits_total = 0
         err = err_fit = sig = 0.0
+        aud_e = aud_s = 0.0
         for c, A in enumerate(A_all):
             p, rc = enc.encode_channel(A, sr, b, psycho=True, fill=fill, mode=mode)
             bits_total += len(p) * 8
             y = r3.synthesise(rc * (N2 / 4.0), N2, x.shape[0])
+            ae, asig = audible_db(A_db_all[c], y - x[:, c], sr, nfr)
+            aud_e += ae
+            aud_s += asig
             lo = 3 * N2
             a = x[lo:-N2, c]
             d = y[lo:-N2]
@@ -99,7 +127,8 @@ def curve(x, sr, budgets, fill=True, mode="safe"):
         kbps = bits_total / dur / 1000.0
         rows.append((b, bits_total / nfr, kbps / x.shape[1],
                      10 * math.log10(sig / max(err, 1e-300)),
-                     10 * math.log10(sig / max(err_fit, 1e-300))))
+                     10 * math.log10(sig / max(err_fit, 1e-300)),
+                     -10.0 * math.log10(max(aud_e, 1e-300) / max(aud_s, 1e-300))))
     return A_all, nfr, rows
 
 
@@ -121,10 +150,16 @@ def main():
         x, sr = read_wav(path, args.secs)
         print(f"\n{os.path.basename(path)}   {x.shape[0]} samples  {sr} Hz  {x.shape[1]} ch")
         print(f"   {'budget':>8} {'b/f file':>10} {'kbit/s/ch':>11}   {'ES':>7}   "
-              f"{'gain-fitted ES':>15}   {'bits are':>9}")
+              f"{'gain-fitted ES':>15}   {'audible':>8}   {'bits are':>9}")
         A_all, nfr, rows = curve(x, sr, budgets, fill=args.fill, mode=args.fill_mode)
-        for b, bpf, kbps, es, esf in rows:
-            print(f"   {b:8d} {bpf:10.1f} {kbps:11.2f}   {es:7.2f}   {esf:15.2f}")
+        for b, bpf, kbps, es, esf, aud in rows:
+            print(f"   {b:8d} {bpf:10.1f} {kbps:11.2f}   {es:7.2f}   {esf:15.2f}   {aud:8.2f}")
+        print("   audible = error above the ORIGINAL's mask, per bin, analysed from the residual."
+              " Higher is better.")
+        print("   ES alone will still reward a layout that buries noise under the mask at cost, "
+              "so read it with the audible column, not instead of it. Audible dB is also "
+              "unbounded at the top: once every bin sits under the mask the number runs away, "
+              "so it is a low-rate ruler, not a claim about transparency.")
         # where the bits actually go, once, so nobody has to trust a model of the file again
         _, _, cost = enc.encode_channel(A_all[0], sr, budgets[-1], psycho=True, want_cost=True,
                                         fill=args.fill, mode=args.fill_mode)
