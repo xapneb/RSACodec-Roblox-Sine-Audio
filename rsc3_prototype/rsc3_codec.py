@@ -333,6 +333,69 @@ def band_edges(n_coefs, width=None):
     return np.unique(np.concatenate([[0], np.arange(width, n_coefs + 1, width), [n_coefs]]))
 
 
+# Band geometry for --erb-bands. The step is what the flat grid's single knob cannot buy: a
+# 32-bin band is 688 Hz wide at 600 Hz, where one ERB is 130 Hz and one band therefore covers
+# about five critical bands, and 750 Hz wide at 15 kHz, where one ERB is 2170 Hz and one band is
+# wider than the ear's own window. The spacing below is what makes both ends correct at once.
+#
+# The edges derive from (n_coefs, sr) alone, so a file that says ERB_FLAG carries no geometry
+# side info: the decoder recomputes them and there is nothing to send, and nothing to drift.
+ERB_DZ = 3.0
+ERB_MAXW = 64
+ERB_MINW = 2
+
+
+def erb_band_edges(n_coefs, sr, dz=ERB_DZ, maxw=ERB_MAXW, minw=ERB_MINW):
+    """Band edges stepping `dz` ERB-rate per band, floored and capped in bins.
+
+    Same axis as `_erb_rate`, on the bin-index convention that function uses, so a band edge and
+    the masking skirt that decided it agree about where a coefficient sits. `maxw` is a cap and
+    not a failure of the axis: above roughly 6 kHz a uniform grid is already wider than one ERB,
+    and 64 is what the existing pyramid tables can name (`BAND_MAX` is `_PVQ_N`). `minw` is the
+    floor the advance cannot go below, so a band cannot be squeezed to nothing where the axis is
+    finer than the grid.
+    """
+    z = _erb_rate(n_coefs, sr)
+    df = sr / (2.0 * n_coefs)
+    edges = [0]
+    k = 0
+    while k < n_coefs:
+        k2 = int(round(((10.0 ** ((z[k] + dz) / 21.4) - 1.0) / 0.006) / df))
+        k2 = min(max(k2, k + minw), min(k + maxw, n_coefs))
+        if k2 <= k:                      # the axis is out of room inside minw
+            k2 = min(k + minw, n_coefs)
+            if k2 <= k:
+                break
+        edges.append(k2)
+        k = k2
+    return np.array(edges, np.int64)
+
+
+def stream_edges(n2, sr, width, erb=False):
+    """One geometry for one file: (edges, bins per band), from the header fields alone.
+
+    Both tools call this and nothing else. The flat answer is what `band_edges` has always given,
+    so a file without ERB_FLAG stacks coefficients exactly as it did, and an ERB file needs no
+    geometry beyond `sr` and `n2` - which is the whole reason the change is a bit and not a field.
+    """
+    n_coefs = int(n2) // 2
+    if erb:
+        edges = erb_band_edges(n_coefs, sr)
+    else:
+        edges = band_edges(n_coefs, width)
+    return edges, np.diff(edges).astype(np.int64)
+
+
+def band_widths(n_coefs, sr, erb=False, width=None):
+    """Bins per band, as both tools must agree on them.
+
+    The flat grid is the `erb=False` case, so the flag is the only thing that changes the shape of
+    this array and a uniform file can never be affected by it.
+    """
+    edges = (erb_band_edges(n_coefs, sr) if erb else band_edges(n_coefs, width))
+    return np.diff(edges).astype(np.int64)
+
+
 def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, spl_ref=96.0, **kw):
     """
     The highest noise level that stays masked at each coefficient of one frame, or of a stack

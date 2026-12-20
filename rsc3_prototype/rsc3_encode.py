@@ -56,6 +56,71 @@ def auto_width(bpf):
     return BAND_AUTO if w > BAND_MAX else w
 
 
+# The file's band geometry, set once in main before anything is coded. Both are None on the flat
+# grid, which is what every file written before ERB_FLAG has in its header, and every path below
+# is written so that None is the old arithmetic: same reshape, same width scalar, same bits.
+# EDGES is the ragged grid's bounds; BW is its per-band bins, and the widest of them is what the
+# scalar fields are given as `width` because a padded row still has to have room to lie down.
+EDGES = None
+BW = None
+# The row width the fields are actually laid out with: the widest band on a ragged grid, the
+# single width on a flat one. A padded stack is addressed by column, so this is what the mantissa
+# loops and the noise draws are given, and on the flat path it is simply WIDTH.
+WIDTH_PAD = WIDTH
+
+
+def geometry(n2, sr, width, erb=False):
+    """Publish this file's geometry as the module globals, and say which one it is.
+
+    Called once, before the rate solve, so a search that tried two geometries would be measuring
+    two different codecs and calling it a rate curve.
+
+    The flat answer is None on purpose rather than the uniform edge array: every call site below
+    treats None as "the old arithmetic", so leaving the flat path with edges would route a
+    pre-ERB file through the ragged helpers and make the byte-identity claim depend on the helpers
+    being right instead of on them not being called."""
+    global EDGES, BW, WIDTH_PAD
+    if not erb:
+        EDGES = BW = None
+        WIDTH_PAD = int(width)
+        return None, None
+    EDGES, BW = r3.stream_edges(n2, sr, width, erb=True)
+    WIDTH_PAD = int(BW.max())
+    return EDGES, BW
+
+
+def n_bands(nc, width):
+    if BW is not None:
+        return len(BW)
+    return st.band_grid(nc, width)
+
+
+def pad_width(width):
+    """The row width the fields are laid out with, read off the geometry in force now.
+
+    `WIDTH_PAD` is not used here on purpose: the probes and this repo's own round-trip gate set
+    `WIDTH` directly without going through `main()`, and a stale pad is a frame whose mantissas
+    are 32 bins wide and whose noise is drawn 16 at a time."""
+    return int(BW.max()) if BW is not None else int(width)
+
+
+def band_stack(A, width):
+    """Coefficient rows to (frames, bands, widest), the way every field indexes a band."""
+    if BW is None:
+        return A.reshape(A.shape[0], n_bands(A.shape[1], width), width)
+    return st.ragged_stack(A, EDGES)
+
+
+def band_unstack(X, width):
+    """The inverse, and the reason `reshape(-1)` stopped appearing at the end of a reconstruction.
+
+    A ragged stack is not a reshape of a coefficient row, and a flat one is. Both answers are the
+    same numbers on the flat path, which is the property the byte-identity check is for."""
+    if BW is None:
+        return np.asarray(X).reshape(np.asarray(X).shape[:-2] + (-1,))
+    return st.ragged_unstack(X, EDGES)
+
+
 def read_wav(path):
     with wave.open(path, "rb") as wf:
         sr = wf.getframerate()
@@ -82,8 +147,7 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
     not depend on the plane count.
     """
     nfr, nc = A.shape
-    nb = st.band_grid(nc, WIDTH)
-    A3 = A.reshape(nfr, nb, WIDTH)
+    A3 = band_stack(A, WIDTH)
     bits = band_bits(A, sr, budget, A_db=A_db, thr=thr, pvq=pvq)
     E = st.band_exponents(A3)
     if pvq:
@@ -103,15 +167,15 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
     # Both fields are painted from one array now: the band's own energy. The shape word used to
     # ask for the mask as a ceiling and the run law used to ask for it per band; neither does, so
     # the rate model has one fewer thing it can disagree with the writer about.
-    lvl = st.band_fill_level(A3) if (fill or shape) else None
+    lvl = st.band_fill_level(A3, W=BW) if (fill or shape) else None
     if fill:
         fills = st.run_fill_words_all(lvl, bits, mode)
     if shape:
-        reg = st.shape_reg(sr, nc * 2, WIDTH)
+        reg = st.shape_reg(sr, nc * 2, WIDTH, edges=EDGES)
         shapes = st.shape_window(lvl, bits, reg, sblock)
     return int(st.frame_costs(E, bits, mant, WIDTH, fill_levels=fills,
                               shape_fields=shapes, pvq_costs=pvq_costs,
-                              pvq_compact=pvq_compact).sum()) + _mask_bits(ms)
+                              pvq_compact=pvq_compact, W=BW).sum()) + _mask_bits(ms)
 
 
 def _sample_starts(nfr, win=48, nwin=5):
@@ -235,22 +299,28 @@ def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
     rank is the raw level. Masked bands stay closed.
     """
     nfr, nc = A.shape
-    nb = st.band_grid(nc, WIDTH)
+    nb = n_bands(nc, WIDTH)
     if not pvq:
-        b = r3.allocate(A, sr, budget, psycho=psycho, A_db=A_db, thr=thr)
-        b = b.reshape(nfr, nb, WIDTH).max(axis=2)
+        b = r3.allocate(A, sr, budget, psycho=psycho, A_db=A_db, thr=thr, edges=EDGES)
+        b = st.band_padded_max(band_stack(b, WIDTH), BW)
         return np.clip(b.astype(np.int64), 0, st.MAX_BITS)
     if A_db is None:
         A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
     if thr is None:
         thr = r3.threshold_dbfs(A_db, sr, nc, psycho=psycho)
-    A3 = A.reshape(nfr, nb, WIDTH)
+    A3 = band_stack(A, WIDTH)
     l2 = np.sqrt(np.maximum((A3 ** 2).sum(axis=-1), 1e-30))
     level = 20.0 * np.log10(l2)
-    thr_b = np.min(thr.reshape(nfr, nb, WIDTH), axis=-1)
+    thr_b = st.band_padded_min(band_stack(thr, WIDTH), BW)
     share = None
     if psycho:
-        hz = (np.arange(nb) + 0.5) * WIDTH * float(sr) / (2.0 * nc)
+        # Half a bin. The flat grid's centres came from `(j + 0.5) * width`, which is the band's
+        # midpoint and not the mean of the bins inside it, and that difference is worth keeping
+        # out of this call: it is the number `ear_filter_share_db` prices a step with, and a
+        # pyramid stream that moved by a fraction of a dB because of a helper rewrite is not a
+        # finding, it is a regression. So the flat path keeps its own arithmetic.
+        hz = ((np.arange(nb) + 0.5) * WIDTH * float(sr) / (2.0 * nc) if EDGES is None
+              else st.band_centres(EDGES, sr, 2 * nc))
         share = r3.ear_filter_share_db(level, hz)
     b = r3.waterfill_select(level, thr_b, np.maximum(level, thr_b), budget, share_db=share)
     return np.clip(b.astype(np.int64), 0, st.MAX_BITS)
@@ -343,7 +413,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     each frame. None leaves the payload identical to a file with the flag clear.
     """
     nfr, nc = A.shape
-    nb = st.band_grid(nc, WIDTH)
+    nb = n_bands(nc, WIDTH)
     if pvq_compact and not pvq:
         raise ValueError("the compact pyramid field is a pyramid field: with pvq off there is "
                          "nothing to write compactly")
@@ -367,7 +437,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     bits = band_bits(A, sr, budget, psycho, A_db=A_db,
                      thr=thr if (pvq or run_cap or thr is not None) else None,
                      pvq=pvq)
-    A3 = A.reshape(nfr, nb, WIDTH)
+    A3 = band_stack(A, WIDTH)
     E_all = st.band_exponents(A3)
     if pvq:
         # A pyramid band writes no mantissas. Placing every live band of the
@@ -381,9 +451,9 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         M_all = st.quantise_bands(A3, E_all, bits)
         recs_all = None
         pulses_all = None
-    lvl = st.band_fill_level(A3) if (fill or shape) else None
+    lvl = st.band_fill_level(A3, W=BW) if (fill or shape) else None
     caps = lvl if fill else None
-    reg = st.shape_reg(sr, 2 * nc, WIDTH) if shape else None
+    reg = st.shape_reg(sr, 2 * nc, WIDTH, edges=EDGES) if shape else None
     shapes = st.shape_window(lvl, bits, reg, sblock) if shape else None
     # The fill words are a pure function of this frame's dead runs and its own ceilings, so
     # they can be computed for every frame before the loop instead of inside it. Nothing here
@@ -411,14 +481,16 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
             pulses = None if pulses_all is None else pulses_all[f]
         if build_recon:
             sw = st.shape_expand(sf, b, reg, sblock) if shape else None
-            recon[f] = st.reconstruct_bands(E, b, mant, words, f, WIDTH, shape=sw,
-                                            pulses=pulses).reshape(-1)
+            recon[f] = band_unstack(
+                st.reconstruct_bands(E, b, mant, words, f, pad_width(WIDTH), shape=sw,
+                                     pulses=pulses), WIDTH)
 
         # Channel 0 only, ahead of the frame, so channel 1 keeps the old grammar.
         # The bits sit in the depth bucket: the drift check sums the buckets.
         spent = st.write_ms(w, ms[f]) if ms is not None else 0
         E, field = st.write_frame(w, E, b, mant, prev_E, prev_b, WIDTH,
-                                  fill=words, shape=sf, pvq=recs, pvq_compact=pvq_compact)
+                                  fill=words, shape=sf, pvq=recs, pvq_compact=pvq_compact,
+                                  W=BW)
         if want_cost:
             cost += np.array(field, np.int64)
             cost[1] += spent
@@ -488,6 +560,15 @@ def main():
                          "and mask fields against 16 and spends the saving on coefficients, where "
                          "it buys more than the frequency resolution it gives up. 16 is what every "
                          "file before this had, for A/B against an old stream")
+    ap.add_argument("--erb-bands", dest="erb_bands", action="store_true",
+                    help="place the scalefactor bands on the ERB-rate axis instead of one uniform "
+                         "width. The step is what a flat grid cannot buy: 32 bins are about five "
+                         "critical bands wide at 600 Hz and narrower than one at 15 kHz. Measured "
+                         "on _cat15.wav as +2.9 dB audible at 24 kbit/s and +3.1 dB at 32, against "
+                         "the shipping grid at the same rate, and it costs nothing in the file "
+                         "beyond the header bit - the decoder recomputes every edge from sr and n2. "
+                         "It does not combine with an explicit --band-width, with --pvq, or with "
+                         "mid/side, each of which prices a band as a fixed number of bins")
     ap.add_argument("--pvq", action="store_true",
                     help="each live band is one energy and a pyramid shape over all of "
                          "its bins. Dead bands stay fill or silence. Off unless asked")
@@ -582,10 +663,29 @@ def main():
         bpf = args.budget if args.budget else args.bitrate * 1000.0 / (sr / (N2 // 2))
         WIDTH = auto_width(bpf)
     r3.BAND_WIDTH = WIDTH
+    # The ERB grid is the other geometry this file can carry, and it is the one thing here that
+    # cannot be expressed as a width. It replaces the flat grid rather than adjusting it, so an
+    # explicit --band-width next to it is a contradiction and not a default: --band-width is what
+    # every field is priced by, and ERB is what makes that number mean nothing.
+    if args.erb_bands and args.band_width != "auto":
+        raise SystemExit("--erb-bands and an explicit --band-width cannot share a file. The ERB "
+                         "grid *is* the band geometry, and it has no single width to be given")
+    if args.erb_bands and args.pvq:
+        raise SystemExit("--erb-bands with --pvq is not a supported stream. A pyramid is written "
+                         "over a whole band and its tables are indexed by width, which is the one "
+                         "number the ragged grid does not have. The scalar path is the one the ERB "
+                         "result was measured on, so that is what this bit ships")
+    geometry(N2, sr, WIDTH, erb=args.erb_bands)
+    nbands = len(BW) if BW is not None else n_bands(N2 // 2, WIDTH)
+    if args.erb_bands:
+        print(f"   ERB-rate grid: {nbands} bands, {int(BW.min())}-{int(BW.max())} bins, "
+              f"derived from {sr} Hz and n2={N2}", flush=True)
     out = args.output or (os.path.splitext(args.input)[0] + ".rsc3")
     print(f"RSC3 encode   {args.input}", flush=True)
     print(f"   {n_samp} samples  {dur:.2f}s  {sr} Hz  {nch}ch   {nfr} frames   "
-          f"block {N2}  {WIDTH}-bin bands  {N2 // 2 // WIDTH} bands", flush=True)
+          f"block {N2}  "
+          + (f"ERB-rate bands x{nbands}  " if args.erb_bands
+             else f"{WIDTH}-bin bands  {N2 // 2 // WIDTH} bands  "), flush=True)
 
     # One pass. The bar covers the frames plus one step per channel for the error score.
     n_pass = nfr * nch
@@ -598,6 +698,13 @@ def main():
         args.ms = nch == 2
     if args.ms and nch != 2:
         print("   mid/side needs two channels; leaving them independent", flush=True)
+        args.ms = False
+    if args.erb_bands and args.ms:
+        # Mid/side rotates groups of bands by reshaping the coefficient row, which is the one
+        # operation a ragged grid does not have. Nothing about the ERB result was measured with it
+        # on, so this is a limitation of the geometry and it says so instead of guessing.
+        print("   mid/side is off under --erb-bands: the mask rotates bands by a fixed reshape. "
+              "The two channels are coded independently", flush=True)
         args.ms = False
     A_all = [r3.amplitude(r3.analyse(x[:, c], N2)[0], N2) for c in range(nch)]
     # Rotate before the mask and the rate solve. Waterfill, fill, shape, and
@@ -716,6 +823,7 @@ def main():
                              | (st.PVQ_FLAG if args.pvq else 0)
                              | (st.PVQ_COMPACT_FLAG if args.pvq_compact else 0)
                              | (st.MS_FLAG if ms_rows is not None else 0)
+                             | (st.ERB_FLAG if args.erb_bands else 0)
                              | (st.shape_block_shift(sblock) << st.SHAPE_BLOCK_SHIFT_W
                                 if args.fill_shape and sblock != st.SHAPE_BLOCK else 0),
                        gain=gain)

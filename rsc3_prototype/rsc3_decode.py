@@ -24,12 +24,32 @@ import rsc3_progress as prog
 import rsc3_stream as st
 
 
+def _unstack(X3, edges, W):
+    """Band-major form back to one row of coefficients. Without a geometry, a reshape.
+
+    With one, the padded columns have to be dropped where they were added, and no reshape can say
+    which those were. Both tools end their frames here, so this is where an encoder that guessed
+    and a decoder that guessed differently would finally disagree.
+    """
+    if edges is None or W is None:
+        X = np.asarray(X3)
+        return X.reshape(X.shape[:-2] + (-1,))
+    return st.ragged_unstack(X3, edges)
+
+
 def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pvq=False,
-                   progress=None, ms=False, sblock=st.SHAPE_BLOCK, pvq_compact=False):
+                   progress=None, ms=False, sblock=st.SHAPE_BLOCK, pvq_compact=False,
+                   edges=None, W=None):
     """
     Rebuild the amplitude-domain coefficients using only what the stream says. The step comes
     from E and b in the file, and the amplitudes come out of reconstruct_bands, which is the
     encoder's own formula.
+
+    `edges` and `W` are this file's band geometry, and the caller derives them from the header
+    rather than being told them. Left out, every band is `width` bins, which is what a file whose
+    ERB bit is clear has. That is the whole contract: a stream that says ERB is read on the ERB
+    grid, and one that does not is read on the flat one, and the decoder is never given a geometry
+    the encoder did not write.
 
     fill comes from the header flag, not from guessing. Everything else the decoder needs for
     the noise - which bands are dead, and what values the noise takes - it can derive, and that
@@ -58,9 +78,13 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
     if pvq and not sr:
         raise ValueError("a pulse field needs the sample rate from the header")
     n_coef = n2 // 2
-    nb = st.band_grid(n_coef, width)
+    if W is not None:
+        nb = len(W)
+        width = int(max(W))
+    else:
+        nb = st.band_grid(n_coef, width)
     r = st.Reader(payload)
-    reg = st.shape_reg(sr, n2, width) if shape else None
+    reg = st.shape_reg(sr, n2, width, edges=edges) if shape else None
     X = np.zeros((nfr, n_coef))
     prev_E = np.zeros(nb, np.int64)
     prev_b = np.zeros(nb, np.int64)
@@ -71,7 +95,7 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
         if fill or shape or pvq:
             got = st.read_frame(r, prev_E, prev_b, width, fill=fill, shape=shape, reg=reg,
                                 pvq=pvq, sr=sr or 0, n2=n2, sblock=sblock,
-                                pvq_compact=pvq_compact)
+                                pvq_compact=pvq_compact, W=W)
             if pvq:
                 E, b, mant, codes, words, pulses = got
             elif shape:
@@ -81,11 +105,11 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
                 E, b, mant, codes = got
                 words = None
                 pulses = None
-            X[f] = st.reconstruct_bands(E, b, mant, codes, f, width, shape=words,
-                                        pulses=pulses).reshape(-1)
+            X[f] = _unstack(st.reconstruct_bands(E, b, mant, codes, f, width, shape=words,
+                                                pulses=pulses), edges, W)
         else:
-            E, b, mant = st.read_frame(r, prev_E, prev_b, width)
-            X[f] = st.reconstruct_bands(E, b, mant).reshape(-1)
+            E, b, mant = st.read_frame(r, prev_E, prev_b, width, W=W)
+            X[f] = _unstack(st.reconstruct_bands(E, b, mant), edges, W)
         prev_E, prev_b = E, b
         if progress is not None:
             progress()
@@ -123,6 +147,18 @@ def main():
     pvq_compact = pvq and bool(h["flags"] & st.PVQ_COMPACT_FLAG)
     if ms and h["nch"] != 2:
         raise ValueError(f"mid/side flag is set and the file has {h['nch']} channels")
+    # The ERB grid is not a width, so the bit is not decoration: it decides the shape of every
+    # field below. The edges come from sr and n2, both of which the header already carries, which
+    # is what lets the geometry cost one bit instead of a table.
+    erb = bool(h["flags"] & st.ERB_FLAG)
+    edges = W = None
+    if erb:
+        edges, W = r3.stream_edges(n2, h["sr"], h["width"], erb=True)
+        if pvq:
+            raise ValueError("this file asks for both the ERB band grid and a pyramid field. A "
+                             "pyramid is written over a fixed number of bins, so that pair is not "
+                             "a stream this codec can read, and an encoder that wrote it packed "
+                             "it by hand")
 
     print(f"RSC3 decode   {args.input}", flush=True)
     print(f"   {n_samp} samples  {nfr} frames  {h['sr']} Hz  {h['nch']}ch   "
@@ -140,7 +176,7 @@ def main():
                                  fill=bool(h["flags"] & st.FILL_FLAG),
                                  shape=bool(h["flags"] & st.SHAPE_FLAG), sr=h["sr"],
                                  pvq=pvq, progress=bar.step, ms=ms and i == 0, sblock=sblock,
-                                 pvq_compact=pvq_compact)
+                                 pvq_compact=pvq_compact, edges=edges, W=W)
             if ms and i == 0:
                 X, mask = got
                 frames.append(X)

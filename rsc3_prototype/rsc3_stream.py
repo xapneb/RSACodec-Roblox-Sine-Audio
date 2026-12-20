@@ -70,6 +70,14 @@ PVQ_FLAG = 8
 # The mask is in channel 0 only, one decision for every MS_GROUP bands. A clear flag
 # is the old independent channels, byte for byte.
 MS_FLAG = 16
+# Header flag bit 9: the band grid is the ERB-spacing one, derived from (sr, n2) rather than read
+# off a width. Bits 0 to 4, 5, 6, 7 and 8 are taken - fill, shape, gain, pyramid, mid/side, the two
+# shape-word width bits, the compact pyramid field and the unit word - so 512 is the first free one.
+# Nothing about the geometry is sent in the body: with sr, n2 and this bit the decoder recomputes
+# every edge itself, which is the only reason the change costs a bit and not a field. What it does
+# cost is everything else: a decoder that ignores the bit reads the wrong widths and desyncs on the
+# first frame, so it is honoured, not noticed.
+ERB_FLAG = 512
 # Header flag bit 7: the pyramid field carries no count and no fixed top bit.
 #
 # Two pieces of a band's field were paying for arithmetic the decoder can do itself:
@@ -219,6 +227,45 @@ def gap_bits(width):
 
 def count_bits(width):
     return max(int(np.ceil(np.log2(width + 1))), 1)
+
+
+def band_width_field(W, n=None):
+    """The per-band widths a frame is written with, as one array.
+
+    `W=None` is the flat grid: every band is `width` bins, which is what the scalar functions have
+    always charged. Returning the broadcast form means the fields under test only ever see one
+    kind of width, so a ragged file cannot be priced one way and written another.
+    """
+    if W is None:
+        return None
+    W = np.asarray(W, np.int64)
+    if n is not None and W.size != n:
+        raise ValueError(f"{W.size} band widths for {n} bands")
+    return W
+
+
+def gap_bits_w(W):
+    """gap_bits over a stack of widths. Same arithmetic, so uniform and ragged agree."""
+    W = np.asarray(W, np.int64)
+    return np.maximum(np.ceil(np.log2(np.maximum(W - 1, 1))).astype(np.int64), 1)
+
+
+def count_bits_w(W):
+    W = np.asarray(W, np.int64)
+    return np.maximum(np.ceil(np.log2(W + 1)).astype(np.int64), 1)
+
+
+def band_centres(edges, sr, n2):
+    """One frequency per band: its middle bin, in Hz. Derived, like everything else.
+
+    The shape field's region is asked for as 'band centre above SHAPE_F0', and the flat grid used
+    to answer that by reshaping the bin-frequency row, which needs a uniform width. This answers
+    it from edges, so both grids get the same number for the same band and a ragged file's shape
+    region cannot disagree with itself.
+    """
+    edges = np.asarray(edges, np.int64)
+    mid = (edges[:-1] + edges[1:] - 1) * 0.5
+    return mid * (float(sr) / int(n2))
 
 
 # ------------------------------------------------------------------ bit packer
@@ -614,6 +661,52 @@ def band_grid(n_coefs, width):
     if n_coefs % width:
         raise ValueError(f"{n_coefs} coefficients do not divide into bands of {width}")
     return n_coefs // width
+
+
+def ragged_stack(A, edges):
+    """A coefficient stack `(frames, n_coefs)` into `(frames, bands, widest)`.
+
+    This is what makes a non-uniform grid addressable by code that indexes a band by a *column*,
+    which is every field in this file: the widest band is the array's last axis, and a narrower
+    band simply does not use its right-hand columns. Those columns hold zeros, are never written,
+    and never survive `ragged_unstack`, so they cannot change what decodes - and `band_grid`'s
+    divisibility rule does not apply, because nothing is being reshaped.
+
+    Bins go in band order, so a uniform grid produces the tensor a `reshape` would have, and the
+    scalar path cannot tell the two helpers apart from a reshape.
+    """
+    edges = np.asarray(edges, np.int64)
+    w = np.diff(edges)
+    nb, hi = int(w.size), int(w.max())
+    A = np.asarray(A)
+    if A.shape[-1] != int(edges[-1]):
+        raise ValueError(f"stack has {A.shape[-1]} coefficients, edges stop at {int(edges[-1])}")
+    col = np.arange(hi, dtype=np.int64)
+    ok = col[None, :] < w[:, None]
+    idx = np.where(ok, edges[:-1][:, None] + col[None, :], 0).reshape(-1)
+    out = A[..., idx].reshape(A.shape[:-1] + (nb, hi))
+    return np.where(ok, out, 0)
+
+
+def ragged_unstack(A3, edges):
+    """The inverse: band-major padded form back to one row of coefficients, in order.
+
+    Both the encoder's own reconstruction and the decoder's samples come out of this, so a bin
+    that landed in the wrong band on the way in cannot land back where it came from.
+    """
+    edges = np.asarray(edges, np.int64)
+    w = np.diff(edges)
+    A3 = np.asarray(A3)
+    nb, hi = int(w.size), int(w.max())
+    if A3.shape[-2:] != (nb, hi):
+        raise ValueError(f"stack is {A3.shape[-2:]}, edges want {(nb, hi)}")
+    col = np.arange(hi, dtype=np.int64)
+    ok2 = col[None, :] < w[:, None]
+    ok = ok2.reshape(-1)
+    idx = np.where(ok2, edges[:-1][:, None] + col[None, :], 0).reshape(-1)[ok]
+    flat = np.zeros(A3.shape[:-2] + (int(edges[-1]),), A3.dtype)
+    flat[..., idx] = A3[..., :, :].reshape(A3.shape[:-2] + (nb * hi,))[..., ok]
+    return flat
 
 
 def band_exponents(A_band):
@@ -1048,7 +1141,30 @@ def run_fill_words(cap_db, b_band, mode="safe"):
     return out
 
 
-def band_fill_level(A_band):
+def band_padded_max(A3, W):
+    """The widest bin a band owns, with the padding's columns left out.
+
+    A flat stack is never padded, so this is `max(axis=-1)` on that path and the flat grid cannot
+    tell the two calls apart. Written out this way because a band's own row can be all negative,
+    where a plain max would return a padded zero and hand the band the depth of silence.
+    """
+    if W is None:
+        return np.asarray(A3).max(axis=-1)
+    W = np.asarray(W, np.int64)
+    col = np.arange(np.asarray(A3).shape[-1], dtype=np.int64)
+    return np.where(col < W[:, None], np.asarray(A3), -np.inf).max(axis=-1)
+
+
+def band_padded_min(A3, W):
+    """The quietest bin a band owns, for the same reason and with the same flat-path identity."""
+    if W is None:
+        return np.asarray(A3).min(axis=-1)
+    W = np.asarray(W, np.int64)
+    col = np.arange(np.asarray(A3).shape[-1], dtype=np.int64)
+    return np.where(col < W[:, None], np.asarray(A3), np.inf).min(axis=-1)
+
+
+def band_fill_level(A_band, W=None):
     """
     The level a dead band is filled to: its own energy, in dB. Nothing else decides it.
 
@@ -1063,17 +1179,31 @@ def band_fill_level(A_band):
     is not a safety property, it is a mute button with a proof attached. ES ranked the arms the
     other way at every rate measured, which is the reason it is not the ruler for this field -
     see rsc3_ear.py, and the table in fill_audit.py's docstring.
+
+    `W` is the per-band bin count. A padded stack is the same row for a wide band and a narrow one,
+    so the narrow band's energy has to be divided by the bins it actually owns: taking the mean of
+    the padded row would fill it at a level its own energy never asked for, and the error is not
+    small - a band 6 bins wide inside a 64-wide stack reads nearly six times too quiet.
     """
-    # Last axis is the bins. A stack of frames is the same reduction, one level per band.
-    return 10.0 * np.log10(np.maximum((np.asarray(A_band) ** 2).mean(axis=-1), 10 ** FILL_FLOOR))
-def shape_reg(sr, n2, width):
+    A = np.asarray(A_band)
+    if W is None:
+        return 10.0 * np.log10(np.maximum((A ** 2).mean(axis=-1), 10 ** FILL_FLOOR))
+    W = np.asarray(W, np.float64)
+    return 10.0 * np.log10(np.maximum((A ** 2).sum(axis=-1) / W, 10 ** FILL_FLOOR))
+def shape_reg(sr, n2, width, edges=None):
     """Which bands the shape field covers: band centres above SHAPE_F0. Derived, never sent -
     the decoder already knows sr, n2 and width from the header, and a field whose position is
     derived is a field that costs nothing to describe. Both sides call this one function, so
-    the region cannot drift between them."""
-    nc = n2 // 2
-    hz = np.arange(nc) * (sr / n2)
-    return hz.reshape(nc // width, width).mean(axis=1) >= SHAPE_F0
+    the region cannot drift between them.
+
+    `edges` is the ragged grid's band bounds. Left out, the flat grid's centres come out of the
+    same helper through the same mid-bin arithmetic, which is why this is not a branch.
+    """
+    if edges is None:
+        edges = np.arange(0, (n2 // 2) + 1, int(width), dtype=np.int64)
+        if int(edges[-1]) != n2 // 2:
+            edges = np.append(edges, n2 // 2)
+    return band_centres(edges, sr, n2) >= SHAPE_F0
 
 
 def shape_block(flags):
@@ -2172,7 +2302,7 @@ def fill_codes_all(A3all, ball, mode="safe"):
 
 
 def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, shape=None,
-                pvq=None, pvq_compact=False):
+                pvq=None, pvq_compact=False, W=None):
     """
     Append one frame's bands to `w`. The writer is told E, b and the mantissas and invents
     nothing: the encoder derives them with quantise_bands, and what the writer serialises is
@@ -2194,7 +2324,14 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
     b = np.asarray(b_band, np.int64)
     mant = np.asarray(mant, np.int64)
     live = b > 0
-    gb, cb = gap_bits(width), count_bits(width)
+    # The widths this frame is written with. Left as None the flat grid answers for every band,
+    # which is what a file without ERB_FLAG wants; with them, `gb` and `cb` become per band and
+    # every field below is priced and packed off the same array the reader will use.
+    W = band_width_field(W, len(b))
+    if W is None:
+        W = np.full(len(b), int(width), np.int64)
+    width = int(W.max())
+    gb, cb = gap_bits_w(W), count_bits_w(W)
     t0 = w.bits()
 
     # The bit counts come first, even though the exponents are what the quantiser was built
@@ -2279,7 +2416,7 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
     n_cnt = nz.sum(axis=1).astype(np.int64)
     b1 = np.maximum(b, 1)
     cost_gap = cb + n_cnt * (gb + 1 + b1)
-    cost_flat = width * (1 + b1)
+    cost_flat = W * (1 + b1)
     # Pyramid bands are not in this field. With the flag clear, pack is every live band and
     # the bits are the ones this function has always written.
     pack = live
@@ -2297,7 +2434,9 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
         jg = np.flatnonzero(pack & ~flat)
         jf = np.flatnonzero(flat)
         if jg.size:
-            scatter(out, n_cnt[jg], np.full(jg.size, cb, np.int64), start[jg] + 1)
+            # The count field is per band, so its width is the band's own. A narrow band does not
+            # get to spend the widest band's bit on a count it cannot reach.
+            scatter(out, n_cnt[jg], cb[jg], start[jg] + 1)
             sel = nz[jg]
             hit = np.flatnonzero(sel)              # band-major, then coefficient order
             bj = hit // width
@@ -2310,15 +2449,20 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
             b_e = b1[jg][bj]
             gaps = pos_e - prev - 1
             vals = (gaps << (1 + b_e)) | ((v_e < 0).astype(np.int64) << b_e) | np.abs(v_e)
-            wd = gb + 1 + b_e
-            scatter(out, vals, wd, start[jg][bj] + 1 + cb + rank * wd)
+            wd = gb[jg][bj] + 1 + b_e
+            scatter(out, vals, wd, start[jg][bj] + 1 + cb[jg][bj] + rank * wd)
         if jf.size:
             m = mant[jf]
             wv = (1 + b1[jf])[:, None]
             c2 = np.arange(width, dtype=np.int64)
             vals = ((m < 0).astype(np.int64) << b1[jf][:, None]) | np.abs(m)
-            scatter(out, vals.reshape(-1), np.repeat(wv, width, axis=1).reshape(-1),
-                    (start[jf][:, None] + 1 + c2[None, :] * wv).reshape(-1))
+            # Only the bins that belong to the band. The stack is padded to the widest band, and
+            # a padded column is zero by construction, but writing it would be the reader reading
+            # bits that were never written, which is the definition of a desync.
+            keep = (c2[None, :] < W[jf][:, None]).reshape(-1)
+            at = (start[jf][:, None] + 1 + c2[None, :] * wv)
+            scatter(out, vals.reshape(-1)[keep], np.repeat(wv, width, axis=1).reshape(-1)[keep],
+                    at.reshape(-1)[keep])
         w.put_bits(out)
     # Live bands, in band order, where the scalar mantissas would have been.
     npvq = 0
@@ -2349,7 +2493,7 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
 
 
 def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
-                pvq_frames=None, pvq_costs=None, pvq_compact=False):
+                pvq_frames=None, pvq_costs=None, pvq_compact=False, W=None):
     """
     What one frame's fields cost, in bits, computed without writing a single bit.
 
@@ -2362,10 +2506,14 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
     payload in the round trip, not assumed, because an estimator that quietly drifts would
     make every bitrate claim wrong in the same direction forever.
     """
-    gb, cb = gap_bits(width), count_bits(width)
+    W = band_width_field(W)
     ball = np.asarray(ball, np.int64)
     Eall = np.asarray(Eall, np.int64)
     mant = np.asarray(mant, np.int64)
+    if W is None:
+        W = np.full(ball.shape[1], int(width), np.int64)
+    width = int(W.max())
+    gb, cb = gap_bits_w(W), count_bits_w(W)
     nfr, nb = ball.shape
     gb_n, cb_n = gap_bits(nb), count_bits(nb)
     tot = np.zeros(6, np.int64)
@@ -2407,7 +2555,7 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
     if scalar is not None:
         n = (mant != 0).sum(axis=2)
         b1 = np.maximum(ball, 1)
-        per = 1 + np.minimum(cb + n * (gb + 1 + b1), width * (1 + b1))
+        per = 1 + np.minimum(cb + n * (gb + 1 + b1), W * (1 + b1))
         tot[2] = int(np.where(scalar, per, 0).sum())
     if pvq_frames is not None:
         # The mask comes from the records the writer was handed, so which bands the scalar
@@ -2417,7 +2565,7 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
             tot[2] += int(np.where(live[f] & ~claimed,
                                    1 + np.minimum(cb + (mant[f] != 0).sum(axis=1) *
                                                   (gb + 1 + np.maximum(ball[f], 1)),
-                                                  width * (1 + np.maximum(ball[f], 1))),
+                                                  W * (1 + np.maximum(ball[f], 1))),
                                    0).sum())
             tot[5] += pvq_bands_cost(pvq_frames[f], ball[f], pvq_compact)
     if fill_levels is not None:
@@ -2428,7 +2576,7 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
             tot[4] += shape_cost(shape_fields[f])
     return tot
 def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
-               pvq=False, sr=0, n2=0, sblock=SHAPE_BLOCK, pvq_compact=False):
+               pvq=False, sr=0, n2=0, sblock=SHAPE_BLOCK, pvq_compact=False, W=None):
     """
     The mirror of write_frame, and the only path a decoder takes. It returns E, b and the
     mantissas; the caller reconstructs with reconstruct_bands, which is the same function the
@@ -2486,14 +2634,26 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
     # Mantissas: one flag per live band, then that band in the shape it chose. The flat shape
     # is just the same (sign, magnitude) tuple for every bin, so the two branches share their
     # inner read and the only difference is whether positions are spelled out.
+    #
+    # `W` is this frame's band widths, derived from the same function the writer used. The rows are
+    # padded to the widest band, so `mant[j]` has room for bins a narrow band does not have, and
+    # those columns stay zero - which is what makes `reconstruct_bands` the same call for both
+    # grids. Per-band widths arrive as numbers, never as a field: `gap_bits` and `count_bits` are
+    # asked per band, and a band that is 6 bins wide does not get to spend 6 bits on a count.
+    W = band_width_field(W, len(b))
+    if W is None:
+        W = np.full(len(b), int(width), np.int64)
+    width = int(W.max())
     mant = np.zeros((len(b), width), np.int64)
-    gb, cb = gap_bits(width), count_bits(width)
+    gb_a, cb_a = gap_bits_w(W), count_bits_w(W)
     claims = pvq_claims(b) if pvq else None
     for j in range(len(b)):
         if b[j] <= 0:
             continue
         if claims is not None and claims[j]:
             continue
+        gb, cb = int(gb_a[j]), int(cb_a[j])
+        nw = int(W[j])
         bw = max(int(b[j]), 1)
         lim = (1 << bw) - 1
         step = 1 + bw
@@ -2501,10 +2661,10 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
         if r.get(1):
             # Flat: every bin is the same width, so the band is one integer and the split
             # stays in this loop. Sixteen get() calls were most of read_frame at a full band.
-            blob = r.take(width * step)
-            shift = width * step
+            blob = r.take(nw * step)
+            shift = nw * step
             row = mant[j]
-            for i in range(width):
+            for i in range(nw):
                 shift -= step
                 v = (blob >> shift) & mask
                 row[i] = -(v & lim) if (v >> bw) else (v & lim)

@@ -481,34 +481,41 @@ trick that costs side info is charged **inside** the budget or the comparison do
   33 kbit/s from 129 kbit/s is not measuring the file. `_erb_ceiling_probe.py` prints the residual
   split behind it: above some point a layout's ES is set by the bins it zeroes, not by the bits it
   spends, so extra budget moves the number zero times and all the motion is in bins under the mask.
-- **ERB-spaced bands are measured, and they are worth a few dB only below about 32 kbit/s.**
-  `_erb_band_probe.py` puts band edges on the codec's own 0.006 ERB-rate axis (`--dz` is the step,
-  `--minw` the floor the advance cannot go below, `--maxw=64` the cap that keeps a band nameable
-  inside the pyramid tables, since `BAND_MAX` is `_PVQ_N` = 64), and the edges come from `sr` and
-  `n2` alone, so the layout costs no side info. Its rate model was checked against a real encode
-  to 1.3% of bits, with ES exact. Matched rate, audible-error dB, higher better, widths
-  16 / 32 / 64 / 128 against ERB at `dz=3`:
+- **ERB-spaced bands ship behind `--erb-bands`, opt-in, worth about 1-2 dB at 24-32 kbit/s and a
+  wash above.** The edges come from `sr` and `n2` alone (38 bands, 6 to 64 bins, `dz=3` ERB-rate
+  steps at 48 kHz / n2=4096, floors `minw=2`, cap `maxw=64`), so the whole layout is one header
+  bit: bit 9, `ERB_FLAG = 512`, because 32 and 64 were already spent on `SHAPE_BLOCK_SHIFT`.
+  Per-band widths are re-derived by both tools and never sent, the ragged stack is a no-op to the
+  flat grid, and a header with the bit clear is byte-identical to the pre-flag encoder on every
+  config tried (mono and stereo, budget and bitrate, fixed and auto width, fill modes). That is
+  what `perf_check.py` would normally bless; this checkout lacks `bench20.wav` so it cannot run,
+  and the check that ran instead is the worktree diff.
 
-  | clip | rate | uniform16 | uniform32 | uniform64 | uniform128 | ERB |
-  |---|--:|--:|--:|--:|--:|--:|
-  | `cat` | 24 kbit/s | 44.4 | 42.7 | 39.8 | 36.1 | **45.8** |
-  | `cat` | 32 kbit/s | 53.0 | 50.2 | 44.0 | 39.3 | 53.1 |
-  | `cat` | 64 kbit/s | **63.1** | 62.0 | 60.0 | 56.0 | 62.0 |
-  | `soup` | 24 kbit/s | 20.8 | **20.9** | 20.4 | 18.7 | 20.7 |
-  | `soup` | 32 kbit/s | **24.0** | 23.7 | 22.9 | 21.2 | 23.2 |
-  | `soup` | 64 kbit/s | **33.5** | 32.3 | 30.2 | 27.7 | 31.1 |
-  | `pix` | 64 kbit/s | **38.0** | 36.5 | 35.3 | 33.9 | 36.0 |
+  What the geometry buys was re-measured end to end through both CLIs, rate-matched by file bytes,
+  on raw bins with no fill, no shape and no mid/side. No-MS is what makes this a band comparison:
+  `--erb-bands` turns MS off, so with MS on the arms measure a stereo trick against a geometry.
+  Audible-error dB, higher better, the shipping 32-bin grid against ERB:
 
-  Measured against the grid that ships at each rate, which is `uniform32` above 853 b/f, ERB gains
-  3.1 dB on `cat` at 24 kbit/s and 2.9 at 32, and loses 0.2 and 0.5 dB on `soup` at the same two
-  rates. Measured against the best grid at any width it wins by 1.4 dB on `cat` at 24 kbit/s,
-  ties it at 32, is 0.2 dB behind on `soup` at 24, and is 1 to 2 dB behind everywhere at 48 and
-  above, where flat 16-bin bands win every clip. The same runs under plain ES rank them the
-  opposite way, monotonically favouring wide bands, and on `pix` that ordering is not monotonic in
-  width at all, which is the tell that it belongs to the ruler and not to the bands.
+  | clip | rate | uniform32 | ERB | delta |
+  |---|--:|--:|--:|--:|
+  | `cat15` | 24 kbit/s | 45.7 | **47.9** | +2.2 |
+  | `cat15` | 32 kbit/s | 54.0 | **55.2** | +1.2 |
+  | `cat15` | 64 kbit/s | **63.8** | 63.4 | -0.4 |
+  | `soup15` | 24 kbit/s | 13.6 | **13.8** | +0.2 |
+  | `soup15` | 32 kbit/s | **17.1** | 15.9 | -1.2 |
+  | `soup15` | 64 kbit/s | 19.8 | **20.5** | +0.7 |
 
-  Not built, deliberately: no header flag, and nothing about the format moved. The probe is not the
-  container, it measures three clips at 15 s, and nothing was listened to.
+  The probe's +3.1/+2.9 dB on `cat` was a one-channel in-process measurement against its own rate
+  model; through the shipping container it is +2.2 and +1.2. Plain ES moves by under a dB across
+  these rows and ranks nothing, which is the flatness the ruler entry above describes.
+  `_erb_ship_measure.py` re-runs exactly these numbers.
+
+  Not default, on purpose: `--erb-bands` cannot carry mid/side, the mask rotates bands by a fixed
+  reshape, and on correlated material MS is worth far more than the geometry. At shipping defaults
+  - fill and shape on - `cat15` at 24 kbit/s: uniform with MS scores 60.9 dB, ERB 46.8. Flat plus MS
+  stays the default, and the ERB grid is for mono or `--no-ms` streams. Making the mask rotate
+  ragged bands is the open item that would let this one take the default slot. Nothing here has
+  been listened to, and it asks to be listened to before anyone ships a Roblox stream on it.
 
 ## Speed
 

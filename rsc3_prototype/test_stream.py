@@ -626,6 +626,103 @@ else:
     check("a 32-bin band round-trips", got32 == 24 and count32,
           f"{got32}/24 bands, and the 32-bin count is in the tables")
 
+# ------------------------------------------------------------------------ ERB grid
+# The ERB flag is the first header bit this codec has grown that changes the *shape* of a field
+# rather than its content: with it set, bands are 6 to 64 bins instead of one width, and every
+# `* width` index and every count width in the frame follows. Two claims matter and both are here,
+# because the failure mode is silent desync and not an exception. The first is that a file whose
+# bit is clear is still written and read on the flat grid, byte for byte, with the ragged code in
+# the path. The second is that the two sides derive the same geometry from the header alone, since
+# nothing in the body describes it.
+erb_sr = 48000
+erb_edges = r3.erb_band_edges(NC, erb_sr)
+erb_W = np.diff(erb_edges).astype(np.int64)
+erb_hi = int(erb_W.max())
+erb_nb = int(erb_W.size)
+
+# (a) the flat grid, routed through the helpers that exist for the ragged one, cannot be told apart
+#     from the reshape it replaced. If this ever fails, a non-ERB file has started depending on the
+#     new code, and the byte-identity claim in the header comment is false.
+A_flat = np.random.default_rng(11).standard_normal((4, NC))
+S_helper = cur.ragged_stack(A_flat, r3.band_edges(NC, W))
+S_reshape = A_flat.reshape(4, NC // W, W)
+check("the ERB stack helpers are invisible to the flat grid",
+      S_helper.shape == S_reshape.shape and np.array_equal(S_helper, S_reshape)
+      and np.array_equal(cur.ragged_unstack(S_helper, r3.band_edges(NC, W)), A_flat),
+      f"{S_helper.shape} against {S_reshape.shape}")
+
+# (b) the geometry is derived, not sent. stream_edges is the one call both tools make; a header
+#     that says nothing has to answer with band_edges, and one that says ERB has to answer with
+#     the same edges the encoder used.
+e_flat, w_flat = r3.stream_edges(N2, erb_sr, W, erb=False)
+e_erb, w_erb = r3.stream_edges(N2, erb_sr, W, erb=True)
+check("the geometry is derived from the header and nothing else",
+      np.array_equal(w_flat, np.full(NC // W, W, np.int64))
+      and np.array_equal(e_erb, erb_edges) and np.array_equal(w_erb, erb_W)
+      and int(e_erb[-1]) == NC and bool(np.all(w_erb >= 1)),
+      f"flat {w_flat.size} x {int(w_flat[0])}, ERB {w_erb.size} bands "
+      f"{int(w_erb.min())}-{int(w_erb.max())}, last edge {int(e_erb[-1])}/{NC}")
+hp2 = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_encode.py"), "--help"],
+                     capture_output=True, text=True)
+check("the ERB grid is named where the flags are documented",
+      "--erb-bands" in hp2.stdout, "the encoder's --help is this codec's usage page")
+
+# (c) a ragged frame writes and reads back exact. Chosen b and a real spectrum, because the whole
+#     point is the mantissa field: a narrow band with a count field that is too wide is a frame
+#     that reads one bin short of where the writer put it, and nothing downstream would notice.
+rng_e = np.random.default_rng(5)
+fr = 3
+Af = np.zeros((fr, NC))
+Eb = []
+Bb = []
+Mm = []
+field_sum = []
+pw = cur.Writer()
+pe = np.zeros(erb_nb, np.int64)
+pb = np.zeros(erb_nb, np.int64)
+for f in range(fr):
+    live = rng_e.integers(0, 6, size=erb_nb).astype(np.int64)
+    for j in range(erb_nb):
+        if live[j]:
+            lo, h2 = int(erb_edges[j]), int(erb_edges[j + 1])
+            Af[f, lo:h2] = rng_e.normal(scale=10.0 ** (-6.0 * rng_e.integers(1, 5)), size=h2 - lo)
+    A3 = cur.ragged_stack(Af[f:f + 1], erb_edges)[0]
+    e = cur.band_exponents(A3)
+    m = cur.quantise_bands(A3.reshape(1, erb_nb, erb_hi), e, live.reshape(1, -1))[0]
+    # The parked state, not the analysis one: a band that is dead this frame keeps the exponent
+    # the frame before it had, and both sides are only allowed to remember that number.
+    e, fd = cur.write_frame(pw, e, live, m, pe, pb, erb_hi, W=erb_W)
+    field_sum.append(fd)
+    pe, pb = e, live.astype(np.int64)
+    Eb.append(e)
+    Bb.append(live)
+    Mm.append(m)
+r_e = cur.Reader(pw.done())
+pe = np.zeros(erb_nb, np.int64)
+pb = np.zeros(erb_nb, np.int64)
+erb_pad = np.arange(erb_hi)[None, :] >= erb_W[:, None]
+exact = True
+for f in range(fr):
+    e, b, m = cur.read_frame(r_e, pe, pb, erb_hi, W=erb_W)
+    exact = exact and np.array_equal(e, Eb[f]) and np.array_equal(b, Bb[f]) and np.array_equal(m, Mm[f])
+    # The padded columns are not a band's bins and must not survive the frame.
+    exact = exact and bool(np.all(m[erb_pad] == 0))
+    pe, pb = e, b
+check("a ragged frame round-trips bin for bin", exact,
+      f"{erb_nb} bands, {int(erb_W.min())}-{int(erb_W.max())} bins, "
+      f"{len(pw.done()) * 8 / fr:.0f} b/f")
+
+# (d) the rate model prices the ragged frame it is given and not the widest band. A model that
+#     charges a 6-bin band a 6-bit count would make every ERB bitrate claim wrong in the same
+#     direction forever, which is the sentence this file already has about the flat grid.
+#
+# Compared against the writer's own per-field buckets, not its byte count: done() pads the last
+# partial byte, and a ragged frame's field sum is the honest number on both sides of that.
+est = cur.frame_costs(np.array(Eb), np.array(Bb), np.array(Mm), erb_hi, W=erb_W)
+check("the frame cost model matches the ragged writer", int(est.sum()) == sum(map(sum, field_sum)),
+      f"model {int(est.sum())} b vs writer {sum(map(sum, field_sum))} b   "
+      f"buckets {[int(x) for x in est]}")
+
 # The encoder's --help is the entry point - it prints the matching decode command, and it is what
 # the flags are documented in - and argparse pushes every help string through `%`-formatting on the
 # way to the terminal. One unescaped percent in a quoted measurement therefore makes the usage line
@@ -637,7 +734,7 @@ hp = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_encode.py"), "--he
 hd = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_decode.py"), "--help"],
                     capture_output=True, text=True)
 named = [f for f in ("--pvq", "--pvq-compact", "--no-pvq-compact", "--pvq-cap", "--band-width",
-                     "--shape-block", "--bitrate", "--budget") if f not in hp.stdout]
+                     "--erb-bands", "--shape-block", "--bitrate", "--budget") if f not in hp.stdout]
 check("the encoder's --help renders and names its fields",
       hp.returncode == 0 and not named,
       (hp.stderr.strip()[-160:] if hp.returncode else "")

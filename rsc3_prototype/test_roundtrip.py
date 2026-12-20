@@ -139,6 +139,20 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     # take it from there and hand it to the modules the same way the CLI does.
     enc.WIDTH = dec.WIDTH = width
     r3.BAND_WIDTH = width
+    # And the same for the other half of the geometry: a file that sets ERB_FLAG is coded on bands
+    # no width describes, so this gate has to derive the edges from sr and n2 exactly like main()
+    # does, and hand them to the decoder. An ERB file round-tripped with the flat grid here would
+    # still "pass" as a mismatch of two wrong answers only if the two sides guessed alike.
+    erb = bool(flags & st.ERB_FLAG)
+    edges = W = None
+    if erb:
+        edges, W = r3.stream_edges(n2, sr, width, erb=True)
+        enc.geometry(n2, sr, width, erb=True)
+    else:
+        # The flat grid means the module's ragged state has to be *cleared*, not left alone. The
+        # arms in this file run in one process, and an ERB case that came before a flat one would
+        # otherwise leave a 38-band EDGES behind, which the flat encoder would keep using.
+        enc.geometry(n2, sr, width, erb=False)
     # Likewise the shape word's span: header bits, not the module's default. A test that left it at
     # the default read a wide word with the narrow codebook, which is a desync, not a round trip.
     sblock = st.shape_block(flags)
@@ -164,10 +178,11 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
                                    ms=(mask if ms and c == 0 else None))
         if ms and c == 0:
             X, got_mask = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill,
-                                             shape=shape, sr=sr, pvq=pvq, ms=True, sblock=sblock)
+                                             shape=shape, sr=sr, pvq=pvq, ms=True, sblock=sblock,
+                                             edges=edges, W=W)
         else:
             X = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill, shape=shape,
-                                   sr=sr, pvq=pvq, sblock=sblock)
+                                   sr=sr, pvq=pvq, sblock=sblock, edges=edges, W=W)
         recons.append(rc)
         decs.append(X)
     if mask is not None and got_mask is not None:
@@ -336,6 +351,16 @@ for extra, tag in ((("--band-width", "16"), "-w16"), (("--shape-block", "2"), "-
     except Exception as e:
         FAILS.append(f"{FIXTURES[0][1]}@10 {tag}: {e}")
         print(f"  {FIXTURES[0][1]}  target 10 {tag}   *** {str(e)[:200]}")
+
+# The ERB grid is the geometry with no width, so it cannot be checked by reading one off the
+# header. This arm is the only place in the gate where the two CLIs have to agree about band
+# boundaries that neither side is told: the encoder derives them for the write and the decoder
+# derives them for the read, and a disagreement is a desync at the first counts field.
+try:
+    one(FIXTURES[0][0], 24, extra=("--erb-bands",), tag="-erb", name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 erb: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 erb   *** {str(e)[:200]}")
 
 # The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
 # appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder
