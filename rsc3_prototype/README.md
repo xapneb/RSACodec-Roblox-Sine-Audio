@@ -597,6 +597,29 @@ trick that costs side info is charged **inside** the budget or the comparison do
   Not default, on purpose, and not listened to. Under shipping defaults (flat + MS) nothing has
   moved: the flag-off byte check proves the old files are the old files.
 
+  Two dials loosen this model, both read from module constants like `--temporal-mask` and both
+  off by default: `--erb-open DB` caps any band's threshold at `band_power − DB`, so a band with
+  signal in it keeps a ladder step no masker may close, and `--erb-spl SPL` raises the ATH
+  floor's playback-level assumption, which is the number its own docstring says to argue with.
+  The probe said the tonal loss was half skirt and half floor, so this is what each half is worth,
+  `cat15`/`soup15` erb scalar at 24 kbit/s, `--no-ms`, audible dB higher better, rates as written:
+
+  | arm | `cat15` | `soup15` |
+  |---|--:|--:|
+  | ERB, bin mask (the reference) | 46.8 @ 49.6 | 12.2 @ 47.1 |
+  | ERB mask, shipped params | 36.1 @ 50.4 | 12.3 @ 45.4 |
+  | + `--erb-open 18` | 36.7 @ 51.8 | 12.3 @ 45.7 |
+  | + `--erb-spl 116` | 39.1 @ 49.8 | 12.2 @ 47.5 |
+  | + both | **40.1** @ 50.8 | 11.7 @ 47.9 |
+
+  The floor is where the money is (+3 dB alone, +4 dB with the ladder cap), the cap alone buys
+  about half a dB, and the shape of the deal is the last row: on tonal material loosening recovers
+  four dB and still sits six behind the bin model, while on noise-like material it costs about two
+  thirds of a dB, which is the price of not over-hiding. Nothing about the dials reaches the file:
+  `test_roundtrip`'s `-pvq-mask-loose` arm re-encodes under both and the same decoder that knows
+  neither reads the stream, ES equal to 0.01 dB. `test_stream` stays green, and with the dials
+  unset the tree is byte-identical to `0b83593` across 12 configs including the mask arms.
+
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
   reader and a new flag yet. If real entropy over the shape distribution is ever bought, that

@@ -569,6 +569,17 @@ def main():
                          "fields it already writes. Encoder only, like --temporal-mask: the decision "
                          "lands in b, which is already in the file, so no header bit and no old file "
                          "moves. Combine with either geometry")
+    ap.add_argument("--erb-open", dest="erb_open", type=float, default=None, metavar="DB",
+                    help="partial masking for --erb-mask: no band's threshold may rise within DB "
+                         "dB of that band's own power, so a band with signal in it keeps a ladder "
+                         "the allocator can buy. 12-25 dB is the useful span; measured with the "
+                         "mask off and full masking, a distant masker's skirt closing quiet "
+                         "neighbours is what costs tonal material. Needs --erb-mask")
+    ap.add_argument("--erb-spl", dest="erb_spl", type=float, default=None, metavar="SPL",
+                    help="the playback-level assumption under --erb-mask, in dB SPL (default 96). "
+                         "Higher means the ATH floor sits lower in dBFS and quiet bands stay "
+                         "open; it is the argument ath_dbfs's own docstring says to have. Needs "
+                         "--erb-mask")
     ap.add_argument("--erb-bands", dest="erb_bands", action="store_true",
                     help="place the scalefactor bands on the ERB-rate axis instead of one uniform "
                          "width. The step is what a flat grid cannot buy: 32 bins are about five "
@@ -711,8 +722,18 @@ def main():
             raise SystemExit("--erb-mask with --blind asks for a masking model and no masking. "
                              "One or the other, not both")
         psycho = "erb"
-        print("   ERB-domain mask (encoder side only; nothing in the header says which model "
-              "made the decisions)", flush=True)
+        r3.ERB_OPEN_DB = args.erb_open
+        r3.ERB_SPL_REF = args.erb_spl
+        extra = ""
+        if args.erb_open is not None:
+            extra += f", bands keep a {args.erb_open:.0f} dB ladder"
+        if args.erb_spl is not None:
+            extra += f", floor assumes {args.erb_spl:.0f} dB SPL"
+        print(f"   ERB-domain mask (encoder side only; nothing in the header says which model "
+              f"made the decisions){extra}", flush=True)
+    elif args.erb_open is not None or args.erb_spl is not None:
+        raise SystemExit("--erb-open and --erb-spl loosen the ERB-domain mask, which "
+                         "--erb-mask is what runs")
     r3.TEMPORAL_MASK = float(args.temporal)
     if args.ms is None:
         args.ms = nch == 2

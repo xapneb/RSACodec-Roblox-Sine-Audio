@@ -425,6 +425,23 @@ def ath_dbfs(n_coefs, sr, spl_ref=96.0):
 _MASK_DZ = 1.0
 _MASK_EDGES_CACHE = {}
 
+# Partial-masking headroom, in dB, or None for full masking. `mask_db_erb` lets every band be
+# a masker, and on tonal material that is all skirt: the measured shape of it was 84% of the
+# bands closing against the bin model's 24%, because a threshold raised by distant maskers
+# leaves the allocator nothing to buy. This caps any band's mask at `open_db` below its own
+# power, so a band above silence always keeps some ladder. A module constant and not another
+# argument for the same reason as TEMPORAL_MASK: the mask is read from three call sites and
+# threading arguments through them is how a codec grows two masks. None is the shipped model,
+# so setting nothing changes no byte and no decision.
+ERB_OPEN_DB = None
+
+# Playback-level assumption for the ATH floor in the ERB mask, in dB SPL, or None for the
+# 96 dB baked into ath_dbfs. Raising it says "this stream plays louder", which lowers the
+# floor in dBFS and lets quiet bands stay open; the docstring of ath_dbfs says this is the
+# number to argue with, so it earns a knob. Only read by the erb branch - the bin mask and
+# the blind arm never see it, so off is again no byte and no decision.
+ERB_SPL_REF = None
+
 
 def _mask_band_edges(n_coefs, sr, dz=_MASK_DZ):
     key = (int(n_coefs), float(sr), float(dz))
@@ -449,7 +466,7 @@ MASK_TONE_FLOOR = 1e-3
 
 
 def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
-                tone_db=3.0, noise_db=3.0, dz=_MASK_DZ):
+                tone_db=3.0, noise_db=3.0, dz=_MASK_DZ, open_db=None):
     """
     Simultaneous-masking threshold in the ERB band domain instead of the bin domain.
 
@@ -493,6 +510,8 @@ def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
         tau[:, j] = 1.0 - np.exp(np.minimum(gm - np.log(am), 0.0))   # flatness -> tonality
     pwr_db = 10.0 * np.log10(np.maximum(pw, 1e-30))
     masker_db = pwr_db + tone_db * tau - noise_db * (1.0 - tau)
+    if open_db is None:
+        open_db = ERB_OPEN_DB
 
     # Asymmetric skirts as a matrix, not a cumsum: at one ERB per band there are about 25 of
     # them, and the matrix is exact by definition where the rank-1 trick assumed a linear
@@ -507,6 +526,10 @@ def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
     np.fill_diagonal(W, 0.0)
     exc = (10.0 ** (masker_db / 10.0)) @ W.T
     exc_db = 10.0 * np.log10(np.maximum(exc, 1e-30)) + 10.0 * np.log10(scale)
+    if open_db is not None:
+        # A band keeps its ladder: its threshold may rise, but never past `pwr_db - open_db`,
+        # so there is always a step of room left to buy in a band that has signal in it.
+        exc_db = np.minimum(exc_db, pwr_db - open_db)
     out = np.empty(X2.shape, np.float64)
     for j in range(len(lo)):
         out[:, lo[j]:hi[j]] = exc_db[:, j:j + 1]
@@ -533,6 +556,8 @@ def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, spl_ref=96.0, **kw):
         del spl_ref
         return np.broadcast_to(floor, A_db.shape).copy() if A_db.ndim > 1 else floor.copy()
     if erb:
+        if ERB_SPL_REF is not None:
+            spl_ref = ERB_SPL_REF
         m = mask_db_erb(A_db, sr, n_coefs, **kw)
         floor = np.maximum(ath_dbfs(n_coefs, sr, spl_ref), QUIET_FLOOR_DBFS)
     else:

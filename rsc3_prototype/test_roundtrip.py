@@ -137,6 +137,15 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     # command line is the only place that knows it ran. Leaving psycho=True here would re-encode
     # the file with the shipping bin mask and call the comparison a round trip.
     psycho = "erb" if "--erb-mask" in extra else True
+    # The loosening dials ride with the model, not the geometry: the CLI applies them through
+    # module constants, so the in-process re-encode below has to apply them too, or this gate
+    # compares a file written under one mask against a re-encode done under another and calls
+    # the difference a round trip. Both reset after, because every case in this file runs in
+    # one process and the last arm's loosening is the next arm's silent regression.
+    r3.ERB_OPEN_DB = (float(extra[extra.index("--erb-open") + 1])
+                      if "--erb-open" in extra else None)
+    r3.ERB_SPL_REF = (float(extra[extra.index("--erb-spl") + 1])
+                      if "--erb-spl" in extra else None)
     n_samp = x.shape[0]
     width = hdr["width"]
     # Both modules keep the band width in a module global that their `main()` sets, and importing
@@ -402,6 +411,17 @@ try:
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 pvq+mask: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 pvq+mask   *** {str(e)[:200]}")
+
+# The loosening dials are read by the encoder from module constants the CLI sets, so this arm
+# is also the gate's own proof that they travel with the file: same dial values in, or the
+# re-encode opens different bands than the bytes on disk and the coefficient check below
+# fails for reasons that have nothing to do with the format.
+try:
+    one(FIXTURES[0][0], 24, extra=("--pvq", "--erb-mask", "--erb-open", "18", "--erb-spl", "116"),
+        tag="-pvq-mask-loose", name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 pvq+mask-loose: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 pvq+mask-loose   *** {str(e)[:200]}")
 
 # The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
 # appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder
