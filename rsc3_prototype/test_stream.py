@@ -723,6 +723,45 @@ check("the frame cost model matches the ragged writer", int(est.sum()) == sum(ma
       f"model {int(est.sum())} b vs writer {sum(map(sum, field_sum))} b   "
       f"buckets {[int(x) for x in est]}")
 
+# (e) the same ragged frame, written as a pyramid. This is the grammar that was rejected when
+#     ERB shipped: the codebook a shape is ranked in is sized by the band's bin count, so the
+#     K table, the gain, the index width and the shape length all have to follow the band. A
+#     reader that asks the widest band those questions on the wrong band does not fail loudly -
+#     it reads the next band's index as the tail of this one, which is a desync with a plausible
+#     first frame. Both field grammars are checked, compact (derived counts) and not, because
+#     they are two different byte orders and only one of them ships at a time.
+for pvq_compact in (False, True):
+    rng_p = np.random.default_rng(9)
+    A1 = np.zeros(NC)
+    A1[rng_p.permutation(NC)[: int(NC * 0.75)]] = 10.0 ** rng_p.normal(-70.0, 12.0,
+                                                                        size=int(NC * 0.75))
+    bp = np.zeros(erb_nb, np.int64)
+    bp[rng_p.permutation(erb_nb)[: erb_nb - 6]] = rng_p.integers(1, 7, size=erb_nb - 6)
+    A3p = cur.ragged_stack(A1[None, :], erb_edges)[0]
+    Ep = cur.band_exponents(A3p)
+    recs_p, pulses_p, Ep2 = cur.plan_pvq_frames(A3p[None], Ep[None], bp[None],
+                                                k_cap=0, synth=True, W=erb_W)
+    pw2 = cur.Writer()
+    _, field_p = cur.write_frame(pw2, Ep2[0], bp, np.zeros((erb_nb, erb_hi), np.int64),
+                                 np.zeros(erb_nb, np.int64), np.zeros(erb_nb, np.int64),
+                                 erb_hi, pvq=recs_p[0], pvq_compact=pvq_compact, W=erb_W)
+    rp = cur.Reader(pw2.done())
+    got = cur.read_frame(rp, np.zeros(erb_nb, np.int64), np.zeros(erb_nb, np.int64), erb_hi,
+                         pvq=True, pvq_compact=pvq_compact, W=erb_W)
+    eb, bb, mb, _c, _w, pulses_d = got
+    X_enc = cur.reconstruct_bands(Ep2[0], bp, np.zeros((erb_nb, erb_hi), np.int64), None, 0,
+                                  erb_hi, shape=None, pulses=pulses_p[0])
+    X_dec = cur.reconstruct_bands(eb, bb, mb, None, 0, erb_hi, shape=None, pulses=pulses_d)
+    same = (np.array_equal(eb, np.where(bp > 0, Ep2[0], 0)) and np.array_equal(bb, bp)
+            and np.array_equal(X_enc, X_dec) and bool(np.all(X_enc[erb_pad] == 0)))
+    cost_p = int(cur.pvq_model_costs(bp.reshape(1, -1), erb_hi, pvq_compact, W=erb_W).sum())
+    cost_p += 1 if pvq_compact else 0
+    check(f"a ragged pyramid frame round-trips{' with derived counts' if pvq_compact else ''}",
+          same, f"{int(bp.sum())} planes over {int((bp > 0).sum())} bands, "
+                f"{field_p[5]} b in the pyramid field, model {cost_p} b")
+    check("  and the pyramid model charges each band its own codebook",
+          cost_p == field_p[5], f"model {cost_p} b vs writer {field_p[5]} b")
+
 # The encoder's --help is the entry point - it prints the matching decode command, and it is what
 # the flags are documented in - and argparse pushes every help string through `%`-formatting on the
 # way to the terminal. One unescaped percent in a quoted measurement therefore makes the usage line

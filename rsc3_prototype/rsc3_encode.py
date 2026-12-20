@@ -158,7 +158,7 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
         Ee[nz] = np.ceil(np.log2(l2[nz])).astype(np.int64)
         E = np.where(live, Ee, E)
         mant = np.zeros(A3.shape, np.int64)
-        pvq_costs = st.pvq_model_costs(bits, WIDTH, pvq_compact)
+        pvq_costs = st.pvq_model_costs(bits, WIDTH, pvq_compact, W=BW)
     else:
         mant = st.quantise_bands(A3, E, bits)
         pvq_costs = None
@@ -446,7 +446,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         # loud file spent the encode.
         M_all = np.zeros(A3.shape, np.int64)
         recs_all, pulses_all, E_all = st.plan_pvq_frames(
-            A3, E_all, bits, k_cap=pvq_cap, synth=build_recon)
+            A3, E_all, bits, k_cap=pvq_cap, synth=build_recon, W=BW)
     else:
         M_all = st.quantise_bands(A3, E_all, bits)
         recs_all = None
@@ -564,11 +564,12 @@ def main():
                     help="place the scalefactor bands on the ERB-rate axis instead of one uniform "
                          "width. The step is what a flat grid cannot buy: 32 bins are about five "
                          "critical bands wide at 600 Hz and narrower than one at 15 kHz. Measured "
-                         "on _cat15.wav as +2.9 dB audible at 24 kbit/s and +3.1 dB at 32, against "
+                         "on _cat15.wav as +2.2 dB audible at 24 kbit/s and +1.2 dB at 32, against "
                          "the shipping grid at the same rate, and it costs nothing in the file "
                          "beyond the header bit - the decoder recomputes every edge from sr and n2. "
-                         "It does not combine with an explicit --band-width, with --pvq, or with "
-                         "mid/side, each of which prices a band as a fixed number of bins")
+                         "It combines with --pvq, where each band buys its codebook in its own bin "
+                         "count, but not with an explicit --band-width or mid/side, which price a "
+                         "band as a fixed number of bins")
     ap.add_argument("--pvq", action="store_true",
                     help="each live band is one energy and a pyramid shape over all of "
                          "its bins. Dead bands stay fill or silence. Off unless asked")
@@ -670,11 +671,6 @@ def main():
     if args.erb_bands and args.band_width != "auto":
         raise SystemExit("--erb-bands and an explicit --band-width cannot share a file. The ERB "
                          "grid *is* the band geometry, and it has no single width to be given")
-    if args.erb_bands and args.pvq:
-        raise SystemExit("--erb-bands with --pvq is not a supported stream. A pyramid is written "
-                         "over a whole band and its tables are indexed by width, which is the one "
-                         "number the ragged grid does not have. The scalar path is the one the ERB "
-                         "result was measured on, so that is what this bit ships")
     geometry(N2, sr, WIDTH, erb=args.erb_bands)
     nbands = len(BW) if BW is not None else n_bands(N2 // 2, WIDTH)
     if args.erb_bands:

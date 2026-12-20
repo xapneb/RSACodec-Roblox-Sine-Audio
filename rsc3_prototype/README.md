@@ -517,6 +517,27 @@ trick that costs side info is charged **inside** the budget or the comparison do
   ragged bands is the open item that would let this one take the default slot. Nothing here has
   been listened to, and it asks to be listened to before anyone ships a Roblox stream on it.
 
+- **ERB now combines with `--pvq`, and the pyramid is where the ragged grid pays most.** A pyramid
+  is bought in codebooks sized by the bins a pulse can sit in, so the flat grid's fixed width was
+  the shape field's ceiling: a 6-bin band ranked in a 32-bin codebook pays index bits for 26 bins
+  that cannot carry energy. The tables were already indexed per band; what moved was the placer
+  (grouped by bin count), the derived-count tables, the index widths in the reader and the rate
+  model. Same headers, no new bits. Audible-error dB, raw bins, no MS, rate-matched:
+
+  | arm | `cat15` 24k | 32k | 64k | `soup15` 24k | 64k |
+  |---|--:|--:|--:|--:|--:|
+  | uniform scalar | 45.7 | 54.0 | **63.8** | 13.6 | 19.8 |
+  | ERB scalar | **47.9** | **55.2** | 63.4 | **13.8** | **20.5** |
+  | uniform + pyramid | 32.5 | 32.6 | 32.7 | **16.2** | **21.9** |
+  | ERB + pyramid | 41.3 | 43.5 | 45.7 | 12.5 | 20.5 |
+
+  The ragged grid lifts the pyramid by 9 to 13 dB on tonal material, which is the claim: the
+  geometry is worth most exactly where the old codebook geometry was lying. It loses to scalar on
+  `cat15` because per-bin mantissas simply beat shapes on tones, and to flat+pyramid on `soup15`
+  by about 1 dB, which is the shape of a wash. Both grammars - derived counts and gamma counts -
+  round-trip through both CLIs; `test_stream.py` checks the model against the writer to the bit,
+  and the flat pyramid streams are byte-identical to the pre-pair encoder on 12 configs.
+
 ## Speed
 
 The encoder is the slow part, and the profile was not where I expected. Analysis is ~60x

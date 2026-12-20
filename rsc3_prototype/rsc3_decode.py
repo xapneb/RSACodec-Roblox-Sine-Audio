@@ -154,11 +154,10 @@ def main():
     edges = W = None
     if erb:
         edges, W = r3.stream_edges(n2, h["sr"], h["width"], erb=True)
-        if pvq:
-            raise ValueError("this file asks for both the ERB band grid and a pyramid field. A "
-                             "pyramid is written over a fixed number of bins, so that pair is not "
-                             "a stream this codec can read, and an encoder that wrote it packed "
-                             "it by hand")
+        # A pyramid on the ERB grid is read the same way as everything else on this grid: each
+        # band buys its codebook in its own bin count, so the K table and the index width are
+        # asked per band. Nothing in the field says so, which is why both sides have to derive
+        # the geometry from sr and n2 and agree down to the pulse.
 
     print(f"RSC3 decode   {args.input}", flush=True)
     print(f"   {n_samp} samples  {nfr} frames  {h['sr']} Hz  {h['nch']}ch   "

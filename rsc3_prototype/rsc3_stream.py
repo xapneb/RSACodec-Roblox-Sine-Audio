@@ -2006,13 +2006,21 @@ def _choose_band(x, b, k_cap):
     return int(q[0]), y[0], int(E[0])
 
 
-def plan_pvq_frames(A3, E, b, k_cap=0, synth=True):
+def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None):
     """Every frame's pyramid bands in one pass.
 
     `A3` is (frames, bands, bins). The returned records follow `plan_pvq`:
     None on a scalar band, and `(q, y)` on a pyramid band. Exponents on those
     bands are the band-energy exponents. `synth` is the samples reconstruct
     plays. A rate check that only needs the payload skips them.
+
+    `W` is the band's own bin count where the grid is ragged. A pyramid is bought with pulses
+    spread over a band's bins, so the number of bins decides both the K its depth names
+    (`pvq_k_for_depth`) and the size of the index space the shape is ranked in. Handing the
+    placer the padded stack would charge a 6-bin band the index space of the widest band and
+    let the placer stop short when the real bins run out; grouping the claimed bands by their
+    own width is the one call site that makes a pyramid honest about a ragged grid. The flat
+    grid reaches the same answer in one group, because every band shares the one width.
     """
     A3 = np.asarray(A3, np.float64)
     E = np.array(E, copy=True)
@@ -2023,14 +2031,25 @@ def plan_pvq_frames(A3, E, b, k_cap=0, synth=True):
     if ff.size == 0:
         pulses = np.zeros(A3.shape, np.float64) if synth else None
         return recs, pulses, E
-    q, y, Ee = _choose_bands(A3[ff, jj], b[ff, jj], k_cap)
-    E[ff, jj] = Ee
-    pulses = None
-    if synth:
-        pulses = np.zeros(A3.shape, np.float64)
-        pulses[ff, jj] = _synth_bands(y, q, Ee, b[ff, jj])
-    for n in range(int(ff.size)):
-        recs[int(ff[n])][int(jj[n])] = (int(q[n]), y[n])
+    if W is None:
+        ws = np.full(nbands, int(width), np.int64)
+    else:
+        ws = np.asarray(W, np.int64).reshape(-1)
+        if ws.size != nbands:
+            raise ValueError(f"the stack has {nbands} bands and the geometry {ws.size}")
+    pulses = np.zeros(A3.shape, np.float64) if synth else None
+    # Group the claimed bands by their own bin count. A group is one batched placer call, and
+    # inside it the shape, the K and the index all see one width, which is what keeps the
+    # derived counts on both sides identical.
+    for w in np.unique(ws[jj]):
+        m = ws[jj] == w
+        w = int(w)
+        q, y, Ee = _choose_bands(A3[ff[m], jj[m], :w], b[ff[m], jj[m]], k_cap)
+        E[ff[m], jj[m]] = Ee
+        if synth:
+            pulses[ff[m], jj[m], :w] = _synth_bands(y, q, Ee, b[ff[m], jj[m]])
+        for n in range(int(m.sum())):
+            recs[int(ff[m][n])][int(jj[m][n])] = (int(q[n]), y[n])
     return recs, pulses, E
 
 
@@ -2078,8 +2097,13 @@ def pvq_field_cost(recs, b, compact=False):
         return 0
     if not compact:
         return sum(_gamma_bits(k) + bj + _index_bits(n, k) for bj, n, k in rows)
-    ktab = pvq_k_table(rows[0][1])
-    derived = all(k == int(ktab[min(bj, MAX_BITS)]) for bj, n, k in rows)
+    ktabs = {}
+    derived = True
+    for bj, n, k in rows:
+        if n not in ktabs:
+            ktabs[n] = pvq_k_table(n)
+        ktab = ktabs[n]
+        derived = derived and (k == int(ktab[min(bj, MAX_BITS)]))
     # An escape frame pays the gamma code as well as the bit that announced it.
     extra = 0 if derived else sum(_gamma_bits(k) for _bj, _n, k in rows)
     return 1 + extra + sum(pvq_gain_width(bj, True) + _index_bits(n, k) for bj, n, k in rows)
@@ -2112,19 +2136,38 @@ def _model_cost_table(width, hi, compact=False):
     return table
 
 
-def pvq_model_costs(band_bits, width, compact=False):
+def pvq_model_costs(band_bits, width, compact=False, W=None):
     """Per-frame pyramid bits the rate model charges.
 
     Same total as `pvq_bands_cost` on a stand-in that puts all K pulses in the
     first bin. The real encoder places those pulses, and the count it writes is
     this K unless a band runs out of energy first. One payload sample corrects
     that. Depth 0 is not a pyramid.
+
+    `W` prices each band with its own bin count. That is not bookkeeping for
+    symmetry: the codebook an index is drawn from grows with the bins a pulse
+    can sit in, so a 6-bin band at depth d is cheaper than a 64-bin band at the
+    same depth, and a model that charges both the widest price makes the rate
+    search believe an ERB frame costs more than the file does.
     """
     b = np.asarray(band_bits, np.int64)
     if b.size == 0:
         return np.zeros(b.shape[0], np.int64)
-    table = _model_cost_table(width, int(b.max()), compact)
-    return table[b].sum(axis=1)
+    if W is None:
+        table = _model_cost_table(width, int(b.max()), compact)
+        return table[b].sum(axis=1)
+    W = np.asarray(W, np.int64).reshape(-1)
+    if W.size != b.shape[1]:
+        raise ValueError(f"the stack has {b.shape[1]} bands and the geometry {W.size}")
+    if int(W.min()) == int(W.max()):
+        table = _model_cost_table(int(W[0]), int(b.max()), compact)
+        return table[b].sum(axis=1)
+    out = np.zeros(b.shape[0], np.int64)
+    for w in np.unique(W):
+        cols = np.flatnonzero(W == w)
+        table = _model_cost_table(int(w), int(b.max()), compact)
+        out += table[b[:, cols]].sum(axis=1)
+    return out
 
 
 def write_pvq_bands(w, recs, b, compact=False):
@@ -2148,7 +2191,7 @@ def write_pvq_bands(w, recs, b, compact=False):
     """
     rows = []
     derived = True
-    ktab = None
+    ktabs = {}
     for j, rec in enumerate(recs):
         if rec is None:
             continue
@@ -2158,9 +2201,13 @@ def write_pvq_bands(w, recs, b, compact=False):
         k = max(int(np.abs(y).sum()), 1)
         if compact:
             # The same question the estimator asks, asked once here so the flag and the fields
-            # cannot disagree about what this frame contains.
-            if ktab is None:
-                ktab = pvq_k_table(int(y.size))
+            # cannot disagree about what this frame contains. On a ragged grid the table is a
+            # function of the band's own bin count, so one table per width seen, in a dict the
+            # flat grid never notices.
+            wj = int(y.size)
+            if wj not in ktabs:
+                ktabs[wj] = pvq_k_table(wj)
+            ktab = ktabs[wj]
             bj = int(b[j])
             if k != int(ktab[bj if bj <= MAX_BITS else MAX_BITS]):
                 derived = False
@@ -2197,7 +2244,7 @@ def write_pvq_bands(w, recs, b, compact=False):
     w.put_fields(np.asarray(vals, np.int64), np.asarray(wds, np.int64))
 
 
-def read_pvq_field(r, at, b, width, compact=False):
+def read_pvq_field(r, at, b, width, compact=False, W=None):
     """One pyramid field, read in band order: (pulse counts, gains, indices).
 
     The mirror of `write_pvq_bands`, and the only place that grammar is read: `read_frame` calls
@@ -2210,6 +2257,12 @@ def read_pvq_field(r, at, b, width, compact=False):
     counts are spelled out again, because a placer that ran out of energy early has a number to
     report and there is no honest way to guess it.
 
+    `W` carries this frame's band widths, derived from the header like everything else in the
+    geometry. A band's width decides its K table and the size of the index space, so on a ragged
+    grid the reader must ask per band; when the claimed bands are all the same width - which is
+    every file this codec shipped before the ERB flag - the widths fold away and the compiled
+    single-table walk reads the same bytes it always did.
+
     The two loops are written out separately rather than branched inside one, because this is the
     decoder's hottest path: a quarter of a million calls over a long file, and a helper call per
     band is a quarter of a million calls more than the grammar needs.
@@ -2221,10 +2274,24 @@ def read_pvq_field(r, at, b, width, compact=False):
     qs = []
     idxs = []
     depths = np.asarray(b, np.int64).reshape(-1)[at].tolist()
+    if W is None:
+        widths = None
+    else:
+        warr = np.asarray(W, np.int64).reshape(-1)
+        if warr.size == 1:
+            widths = None
+        else:
+            widths = warr[at]
     buf = r.bitbuf()
     get = r.get
     seek = r.seek
     tell = r.tell
+    # One width seen means one table, which is what the compiled walks index by. A ragged frame
+    # is read band by band; it is a 38-band file and the walk is not what ships slowly.
+    if widths is not None and len(np.unique(widths)) != 1:
+        return _read_pvq_ragged(r, at, widths, depths, compact)
+    if widths is not None:
+        width = int(widths[0])
     if compact and r.get(1):
         ktab = pvq_k_table(width)
         fixed = _BITS.pvq_band_fixed
@@ -2277,6 +2344,47 @@ def read_pvq_field(r, at, b, width, compact=False):
         ks.append(k)
         qs.append(q + (1 << (bj - 1)) if compact else q)
         idxs.append(idx)
+    return ks, qs, idxs
+
+
+def _read_pvq_ragged(r, at, widths, depths, compact):
+    """The same grammar, read one band at a time, each band in its own width.
+
+    This is what the compiled single-table walk above is for the flat grid. It is not faster and
+    it is not trying to be: a ragged frame is at most a few dozen bands, and the alternative -
+    indexing a shared table with the wrong bin count - is a desync that reads the next band's
+    index as the tail of this one.
+    """
+    ks = []
+    qs = []
+    idxs = []
+    ktabs = {}
+    if compact:
+        derived = r.get(1)
+        for j, (w, bj) in enumerate(zip(widths, depths)):
+            w = int(w)
+            if derived:
+                if w not in ktabs:
+                    ktabs[w] = pvq_k_table(w)
+                k = int(ktabs[w][bj if bj <= MAX_BITS else MAX_BITS])
+            else:
+                k = _read_gamma(r)
+            q = r.get(bj - 1)
+            ncode = pvq_count(w, k)
+            nbits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
+            ks.append(k)
+            qs.append(q + (1 << (bj - 1)))
+            idxs.append(r.get(nbits) if nbits else 0)
+        return ks, qs, idxs
+    for w, bj in zip(widths, depths):
+        w = int(w)
+        k = _read_gamma(r)
+        q = r.get(bj)
+        ncode = pvq_count(w, k)
+        nbits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
+        ks.append(k)
+        qs.append(q)
+        idxs.append(r.get(nbits) if nbits else 0)
     return ks, qs, idxs
 
 
@@ -2683,20 +2791,32 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
             base = i
     pulses = None
     if pvq:
-        # The pyramid bands in the order the writer put them, and their synthesis in one call
-        # rather than one per band: the shape is small integers, so its energy is exact and the
-        # square root is the same scalar either way.
+        # The pyramid bands in the order the writer put them, and their synthesis in one batch
+        # when every band shares a width. A shape is small integers, so its energy is exact and
+        # the square root is the same scalar either way. On the ragged grid each band is read in
+        # its own bin count and its shape lands in the row padded to the widest, where those
+        # columns stay exactly as silent as the padded mantissa columns do.
         at = np.flatnonzero(claims)
-        ks, qs, idxs = read_pvq_field(r, at, b, width, compact=pvq_compact)
-        rows = [_pvq_shape_fast(idx, width, k)[::-1] for idx, k in zip(idxs, ks)]
-        es = [int(E[j]) for j in at]
-        bs = [int(b[j]) for j in at]
+        ks, qs, idxs = read_pvq_field(r, at, b, width, compact=pvq_compact, W=W)
+        ws = np.asarray(W, np.int64).reshape(-1)[at]
+        rows = [_pvq_shape_fast(int(idx), int(w), int(k))[::-1]
+                for idx, w, k in zip(idxs, ws, ks)]
+        es = np.asarray([int(E[j]) for j in at], np.float64)
+        bs = np.asarray([int(b[j]) for j in at], np.int64)
         pulses = np.zeros((len(b), width), np.float64)
         if rows:
-            pulses[at] = _synth_bands(np.asarray(rows, np.float64),
-                                       np.asarray(qs, np.float64),
-                                       np.asarray(es, np.float64),
-                                       np.asarray(bs, np.float64))
+            if int(ws.size) and int(ws.min()) == int(ws.max()):
+                w0 = int(ws[0])
+                pulses[at, :w0] = _synth_bands(np.asarray(rows, np.float64),
+                                               np.asarray(qs, np.float64), es, bs)
+            else:
+                # Ragged: the gain law is per band and its shape is the length of that band, so
+                # this is one call per band. A few dozen bands, and the walk is not what ships
+                # slowly; correctness of the shape is what ships.
+                for i, (rw, wj) in enumerate(zip(rows, ws)):
+                    pulses[at[i], :int(wj)] = _synth_bands(
+                        np.asarray(rw, np.float64).reshape(1, -1),
+                        np.asarray([qs[i]], np.float64), es[i:i + 1], bs[i:i + 1])[0]
     if fill or shape or pvq:
         codes = read_fill(r, b) if fill else None
         words = read_shape(r, b, reg, sblock) if shape else None

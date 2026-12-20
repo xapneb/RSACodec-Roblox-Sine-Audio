@@ -362,6 +362,17 @@ except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 erb: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 erb   *** {str(e)[:200]}")
 
+# The pyramid on the ragged grid is the pair that was rejected last time, and it is the one
+# place where both sides must agree on the bin count without being told. This arm is the only
+# end-to-end check that the decoder's per-band K tables and the encoder's per-band placer
+# derive the same pulses; a disagreement here desyncs inside the first pyramid field.
+try:
+    one(FIXTURES[0][0], 24, extra=("--erb-bands", "--pvq"), tag="-erb-pvq",
+        name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 erb+pvq: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 erb+pvq   *** {str(e)[:200]}")
+
 # The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
 # appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder
 # does not use by default while the one it does use was only ever covered by test_stream's own
