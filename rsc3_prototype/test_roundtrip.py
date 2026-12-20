@@ -129,6 +129,10 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     cap = 0
     if "--pvq-cap" in extra:
         cap = int(extra[extra.index("--pvq-cap") + 1])
+    # Refinement leaves no header bit, so the only way this gate can encode the file it is
+    # about to read is to read the command line that wrote it. Passing a flag the CLI did not
+    # use is what makes an encoder-only claim testable: same input, both shapes of the story.
+    refine = "--pvq-refine" in extra
     n_samp = x.shape[0]
     width = hdr["width"]
     # Both modules keep the band width in a module global that their `main()` sets, and importing
@@ -175,6 +179,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     for c in range(nch_x):
         p, rc = enc.encode_channel(As[c], sr, budget, psycho=True, fill=fill, mode=mode,
                                    shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
+                                   pvq_refine=refine,
                                    ms=(mask if ms and c == 0 else None))
         if ms and c == 0:
             X, got_mask = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill,
@@ -372,6 +377,16 @@ try:
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 erb+pvq: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 erb+pvq   *** {str(e)[:200]}")
+
+# The closed-loop shape is an encoder-only claim, and this arm is where that claim is tested:
+# the same decode run must read a refined file with a decoder that was never told. Equal ES
+# numbers here mean the refined shapes land in the codebook the reader already knows.
+try:
+    one(FIXTURES[0][0], 24, extra=("--erb-bands", "--pvq", "--pvq-refine"),
+        tag="-erb-pvq-refine", name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 erb+pvq+refine: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 erb+pvq+refine   *** {str(e)[:200]}")
 
 # The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
 # appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder

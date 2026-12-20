@@ -762,6 +762,39 @@ for pvq_compact in (False, True):
     check("  and the pyramid model charges each band its own codebook",
           cost_p == field_p[5], f"model {cost_p} b vs writer {field_p[5]} b")
 
+# (f) The closed-loop shape must be *invisible* to the format. Every claim a field makes about
+#     what it contains - the plane count per band, the gain field, the width of the index field -
+#     has to be the same before and after refinement, or the change is not an encoder claim but
+#     a new grammar wearing encoder clothes. Equal scores going up is the gain side; equal field
+#     costs is the honesty side.
+r_off, _p_off, _E_off = cur.plan_pvq_frames(A3p[None], Ep[None], bp[None], k_cap=0,
+                                            synth=False, W=erb_W)
+r_on, _p_on, _E_on = cur.plan_pvq_frames(A3p[None], Ep[None], bp[None], k_cap=0,
+                                         synth=False, W=erb_W, refine=True)
+k_same = score_ok = cost_same = True
+for f in range(len(r_off)):
+    bands = A3p if A3p.ndim == 2 else A3p[f]
+    for j, (rec0, rec1) in enumerate(zip(r_off[f], r_on[f])):
+        if rec0 is None and rec1 is None:
+            continue
+        if (rec0 is None) != (rec1 is None):
+            k_same = False
+            continue
+        y0, y1 = np.asarray(rec0[1], np.int64), np.asarray(rec1[1], np.int64)
+        k_same = k_same and int(np.abs(y0).sum()) == int(np.abs(y1).sum())
+        k_same = k_same and rec0[0] == rec1[0]
+        row = np.asarray(bands[j], np.float64)[:y0.size]
+        s0 = float(row @ y0) ** 2 / max(float(y0 @ y0), 1e-300)
+        s1 = float(row @ y1) ** 2 / max(float(y1 @ y1), 1e-300)
+        score_ok = score_ok and s1 >= s0 * (1.0 - 1e-9)
+    c0 = cur.pvq_field_cost([rec for rec in r_off[f] if rec], bp, compact=True)
+    c1 = cur.pvq_field_cost([rec for rec in r_on[f] if rec], bp, compact=True)
+    cost_same = cost_same and c0 == c1
+    if not (k_same and score_ok and cost_same):
+        break
+check("closed-loop refinement leaves the field cost unchanged", cost_same and k_same,
+      f"K and gain untouched, field cost identical, scores never lower: {score_ok}")
+
 # The encoder's --help is the entry point - it prints the matching decode command, and it is what
 # the flags are documented in - and argparse pushes every help string through `%`-formatting on the
 # way to the terminal. One unescaped percent in a quoted measurement therefore makes the usage line

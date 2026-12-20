@@ -368,7 +368,7 @@ def ms_mask(L, R, width=None, quiet=MS_QUIET, group=None):
 def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe",
                    shape=False, build_recon=True, A_db=None, thr=None,
                    pvq=False, pvq_cap=0, progress=None, ms=None, sblock=st.SHAPE_BLOCK,
-                   pvq_compact=False):
+                   pvq_compact=False, pvq_refine=False):
     """
     Returns (payload, recon), where recon is built by the shared reconstruct_bands - the same
     code the decoder will run - so the encoder's quality number is the decoder's, not the
@@ -446,7 +446,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         # loud file spent the encode.
         M_all = np.zeros(A3.shape, np.int64)
         recs_all, pulses_all, E_all = st.plan_pvq_frames(
-            A3, E_all, bits, k_cap=pvq_cap, synth=build_recon, W=BW)
+            A3, E_all, bits, k_cap=pvq_cap, synth=build_recon, W=BW, refine=pvq_refine)
     else:
         M_all = st.quantise_bands(A3, E_all, bits)
         recs_all = None
@@ -591,6 +591,14 @@ def main():
                          "band's scalar mantissas would have used. Needs --no-pvq-compact: a cap "
                          "is a second input to the count, and the compact field is built on the "
                          "decoder deriving that count from the file alone")
+    ap.add_argument("--pvq-refine", dest="pvq_refine", action="store_true",
+                    help="after placing the pulses, move them until the band's shape score stops "
+                         "improving: a closed loop over the same score the greedy placer climbs, "
+                         "in whole-pulse moves that keep sum(abs) at the K the depth names. "
+                         "Encoder-only: the field, the counts and the decoder do not know a "
+                         "refined file from a placed one, so this needs no flag and old files "
+                         "read unchanged. The placer's one-step-argmax misses combinations "
+                         "(two mid bins beating one high bin), which is what this buys back")
     ap.set_defaults(pvq_compact=None)
     ap.add_argument("--shape-block", dest="shape_block", choices=("auto", "1", "2", "4", "8"),
                     default="auto",
@@ -749,7 +757,8 @@ def main():
                                          A_db=Adb, thr=th,
                                          pvq=args.pvq, pvq_cap=args.pvq_cap,
                                          progress=bar.step, ms=ms_all[ci], sblock=sblock,
-                                         pvq_compact=args.pvq_compact)
+                                         pvq_compact=args.pvq_compact,
+                                         pvq_refine=args.pvq_refine)
             payloads.append(p)
             recons.append(rc)
             costs.append(cost)

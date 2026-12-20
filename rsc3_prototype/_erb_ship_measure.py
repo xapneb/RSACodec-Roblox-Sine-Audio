@@ -25,7 +25,9 @@ N2 = 4096
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 ARMS = {"uniform": [], "erb": ["--erb-bands"],
-        "uniform+pvq": ["--pvq"], "erb+pvq": ["--erb-bands", "--pvq"]}
+        "uniform+pvq": ["--pvq"], "erb+pvq": ["--erb-bands", "--pvq"],
+        "erb+pvq+refine": ["--erb-bands", "--pvq", "--pvq-refine"],
+        "uniform+pvq+refine": ["--pvq", "--pvq-refine"]}
 FIXTURES = ("_cat15.wav", "_soup15.wav")
 RATES = (24, 32, 64)
 # Extra flags put on every arm, not one: the shipping file and the raw-bin file the probe

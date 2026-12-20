@@ -528,8 +528,10 @@ trick that costs side info is charged **inside** the budget or the comparison do
   |---|--:|--:|--:|--:|--:|
   | uniform scalar | 45.7 | 54.0 | **63.8** | 13.6 | 19.8 |
   | ERB scalar | **47.9** | **55.2** | 63.4 | **13.8** | **20.5** |
-  | uniform + pyramid | 32.5 | 32.6 | 32.7 | **16.2** | **21.9** |
+  | uniform + pyramid | 32.5 | 32.6 | 32.7 | 16.2 | 21.9 |
   | ERB + pyramid | 41.3 | 43.5 | 45.7 | 12.5 | 20.5 |
+  | uniform + pyramid + refine | 33.2 | 33.3 | 33.3 | 15.6 | **22.2** |
+  | ERB + pyramid + refine | 42.2 | 44.5 | 46.6 | 13.1 | 21.7 |
 
   The ragged grid lifts the pyramid by 9 to 13 dB on tonal material, which is the claim: the
   geometry is worth most exactly where the old codebook geometry was lying. It loses to scalar on
@@ -537,6 +539,25 @@ trick that costs side info is charged **inside** the budget or the comparison do
   by about 1 dB, which is the shape of a wash. Both grammars - derived counts and gamma counts -
   round-trip through both CLIs; `test_stream.py` checks the model against the writer to the bit,
   and the flat pyramid streams are byte-identical to the pre-pair encoder on 12 configs.
+
+- **`--pvq-refine` closes the loop on placement, and the loop is free to the format.** The placer
+  climbs `(x·y)²/(y·y)` one greedy pulse at a time, and with the gain fixed that score is not a
+  heuristic: it is the exact band MSE. A greedy argmax step is optimal for the step, not for the
+  vector it leaves behind - two mid bins beating one high bin is exactly what a one-step climb
+  misses. Refinement moves whole pulses (never cancelling a pair, so `sum(abs(y))` stays the K
+  the depth names, so the derived counts stay honest) until the score stops improving, on both
+  grids. The field grammar is untouched: the same widths, so the same bytes for a given set of
+  claims, and a decoder that has never seen the word refine reads the file unchanged. Rate-
+  matched, raw bins: +0.9 to +1.0 dB on `cat15` for both grids, +1.2 dB on `soup15` at 64k;
+  two cells (flat `soup15` 24k, ERB `soup15` 32k) came out 0.3-0.6 dB down, which is the honest
+  shape of a local search whose error reshuffles across the mask on noise-like material. The
+  encoder gets slower; the decoder never learns it happened.
+
+- The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
+  that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
+  reader and a new flag yet. If real entropy over the shape distribution is ever bought, that
+  is the number to beat.
+
 
 ## Speed
 

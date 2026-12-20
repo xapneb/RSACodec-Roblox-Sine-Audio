@@ -1902,7 +1902,98 @@ def pvq_gain_value(q, b, compact=False):
     return max(q - (1 << (b - 1)), 0) if b >= 1 else 0
 
 
-def _choose_bands(x, b, k_cap=0):
+def refine_bands(x, y, max_sweeps=8, u_max=16, block=256):
+    """Closed-loop shape: move whole pulses until the score stops improving.
+
+    The placer climbs `(x·y)²/(y·y)` one pulse at a time, and that climb is optimal
+    for the step it is on, not for the vector it leaves behind. This score is not a
+    heuristic either: the gain `q * 2**(E-b)` is chosen from the band's energy before
+    the shape is placed, so `||x - g*y/||y||||` is minimised exactly when this ratio is
+    maximised. Refinement therefore buys real error, not a proxy of it.
+
+    A sweep tries moving one unit pulse from one of the fullest bins to every bin that
+    is empty or already carries the same sign, plus turning one single-pulse bin around.
+    The same-sign rule is what makes a move *move* and not an erase: placing a pulse
+    against an opposite one would cancel a pair and change `sum(abs(y))`, which is the
+    one number the derived counts in this format promise the reader. A cancelled pair
+    is not a shape refinement, it is a different K, so cancellation is out of the
+    neighbourhood by construction rather than checked after.
+
+    Ties keep the vector as it is. A move that scores the same changes the file for
+    nothing, and a codec whose encoder flaps between equal shapes is a codec whose
+    measurements drift with its luck.
+    """
+    x = np.asarray(x, np.float64)
+    y = np.asarray(y, np.int64)
+    if x.ndim == 1:
+        x = x.reshape(1, -1)
+    if y.ndim == 1:
+        y = y.reshape(1, -1)
+    y = y.copy()
+    rows = x.shape[0]
+    for lo in range(0, rows, block):
+        hi = min(lo + block, rows)
+        xb, yb = x[lo:hi], y[lo:hi]
+        n = xb.shape[1]
+        v = np.arange(n)
+        active = np.abs(yb).sum(axis=1) > 1  # one pulse has nowhere to improve from but its own bin
+        for _ in range(max_sweeps):
+            if not active.any():
+                break
+            idx = np.flatnonzero(active)
+            xA, yA = xb[idx], yb[idx]
+            d = (xA * yA).sum(axis=1)
+            qy = (yA * yA).sum(axis=1)
+            base = d * d / np.maximum(qy, 1.0)
+            # The fullest bins are where a misplaced pulse hurts, so they are the u's.
+            order = np.argsort(-np.abs(yA), axis=1)[:, :u_max]
+            yu = np.take_along_axis(yA, order, axis=1)
+            xu = np.take_along_axis(xA, order, axis=1)
+            pu = np.where(yu > 0, 1, np.where(yu < 0, -1, 0))
+            has = yu != 0
+            # Move (u,v): one unit of sign p leaves u for v. L1 is conserved whenever v
+            # does not carry the opposite sign; the +2 on qy is the two unit squares the
+            # pulse occupies once, never counted twice.
+            dv = d[:, None, None] + pu[:, :, None] * (xA[:, None, :] - xu[:, :, None])
+            qv = qy[:, None, None] + 2.0 * pu[:, :, None] * (yA[:, None, :] - yu[:, :, None]) + 2.0
+            ok = (has[:, :, None] & (v[None, None, :] != order[:, :, None])
+                  & ((yA[:, None, :] == 0) | (np.sign(yA[:, None, :]) == pu[:, :, None])))
+            sc = np.where(ok, dv * dv / np.maximum(qv, 1.0), -1.0)
+            # Flip: turn one lone pulse around. Its bin's square is untouched, so only
+            # the correlation moves. A bin holding several pulses cannot flip one unit
+            # without an internal cancel, so only singletons qualify.
+            dfl = d[:, None, None] - 2.0 * pu[:, :, None] * xu[:, :, None]
+            okf = has[:, :, None] & (np.abs(yu) == 1)[:, :, None]
+            sf = np.where(okf, dfl * dfl / np.maximum(qy[:, None, None], 1.0), -1.0)
+            flat = np.concatenate([sc.reshape(idx.size, -1), sf.reshape(idx.size, -1)], axis=1)
+            pick = flat.argmax(axis=1)
+            best = flat[np.arange(idx.size), pick]
+            go = best > base + 1e-12 * (1.0 + base)
+            if not go.any():
+                active[idx] = False
+                break
+            # The flat layout is [moves: U*n cells, then flips: U cells], so an index is a
+            # move while it is under U*n and a flip above it. Reading it as a square grid
+            # sends an applied move to bins that were never scored.
+            rr = np.arange(idx.size)
+            U = min(n, u_max)
+            isf = pick >= U * n
+            uu = np.where(isf, pick - U * n, pick // n)
+            vv = np.where(isf, n, pick % n)
+            ub = order[rr, uu]
+            pb = pu[rr, uu]
+            im = np.flatnonzero(go)
+            mv = im[~isf[im]]
+            yA[mv, vv[mv]] += pb[mv]
+            yA[mv, ub[mv]] -= pb[mv]
+            fl = im[isf[im]]
+            yA[fl, ub[fl]] -= 2 * pb[fl]
+            yb[idx] = yA
+            active[idx[~go]] = False
+    return y
+
+
+def _choose_bands(x, b, k_cap=0, refine=False):
     """Gain and shape for many bands at once.
 
     One row is what `_choose_band` used to do alone: energy in bin order, then
@@ -1912,6 +2003,11 @@ def _choose_bands(x, b, k_cap=0):
     with the JIT the pulses go through the compiled per-band form, which stops
     walking a band once it is done; the block below is the same rule for every
     other box, and `perf_check` is what says they agree.
+
+    `refine` runs `refine_bands` on whatever the placer left, JIT path or not, so
+    the two placements arrive at the closed loop from the same vector and agree
+    by construction. It is an encoder-only claim: the field, the K and the reader
+    see a shape and cannot tell which placed it.
     """
     x = np.asarray(x, np.float64)
     if x.ndim == 1:
@@ -1956,6 +2052,8 @@ def _choose_bands(x, b, k_cap=0):
             y = _BITS.pvq_place(np.ascontiguousarray(x, np.float64),
                                 np.where(live, kk, 0).astype(np.int64))
             y[np.abs(y).sum(axis=1) == 0, 0] = 1
+            if refine:
+                y = refine_bands(x, y)
             return q, y, E
         ax = np.abs(x)
         # A silent bin has no direction. np.sign(0) is 0, which would plant a
@@ -1986,6 +2084,8 @@ def _choose_bands(x, b, k_cap=0):
             left[sel] -= 1
             active = left > 0
     y[np.abs(y).sum(axis=1) == 0, 0] = 1
+    if refine:
+        y = refine_bands(x, y)
     return q, y, E
 
 
@@ -2000,13 +2100,13 @@ def _synth_bands(y, q, E, b):
     return yf * scale[:, None]
 
 
-def _choose_band(x, b, k_cap):
+def _choose_band(x, b, k_cap, refine=False):
     """Gain and shape for one band. The batch placer does the work."""
-    q, y, E = _choose_bands(np.asarray(x, np.float64).reshape(1, -1), [b], k_cap)
+    q, y, E = _choose_bands(np.asarray(x, np.float64).reshape(1, -1), [b], k_cap, refine)
     return int(q[0]), y[0], int(E[0])
 
 
-def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None):
+def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None, refine=False):
     """Every frame's pyramid bands in one pass.
 
     `A3` is (frames, bands, bins). The returned records follow `plan_pvq`:
@@ -2044,7 +2144,7 @@ def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None):
     for w in np.unique(ws[jj]):
         m = ws[jj] == w
         w = int(w)
-        q, y, Ee = _choose_bands(A3[ff[m], jj[m], :w], b[ff[m], jj[m]], k_cap)
+        q, y, Ee = _choose_bands(A3[ff[m], jj[m], :w], b[ff[m], jj[m]], k_cap, refine)
         E[ff[m], jj[m]] = Ee
         if synth:
             pulses[ff[m], jj[m], :w] = _synth_bands(y, q, Ee, b[ff[m], jj[m]])
