@@ -553,6 +553,50 @@ trick that costs side info is charged **inside** the budget or the comparison do
   shape of a local search whose error reshuffles across the mask on noise-like material. The
   encoder gets slower; the decoder never learns it happened.
 
+- **ERB-domain masking ships behind `--erb-mask`, opt-in, and the honest split is loud: it pays
+  on noise-like material and loses on tonal.** Per mask-band (1 ERB wide, `dz=1`, separate from
+  the coding grid) the model computes excitation, spreads it asymmetrically (10 dB/ERB upward,
+  25 down, Glasberg-Moore), offsets tonal bands +3 dB and noisy bands -3 dB by spectral flatness
+  of the band itself, and takes `max` with a ported ATH so `spl_ref` reads again. Nothing reaches
+  the decoder: decisions land in `b`, no header bit, and with the flag off every one of 12 configs
+  (both fixtures, budget and bitrate, flat and ERB, with and without pyramids) is byte-identical
+  to `1937fcb` - the accepted substitute for the `bench20.wav` this checkout lacks, same as the
+  `--erb-bands` entry. `test_roundtrip.py` carries a new `-pvq-mask` arm: a stream encoded under
+  the model, read by a decoder that was never told about it, decodes bit-identically.
+
+  Audible-error dB, `--no-ms`, raw bins, rate-matched by file bytes (`_erb_mask_measure.py`):
+
+  | arm | `cat15` 24k | `soup15` 24k | 32k | 64k |
+  |---|--:|--:|--:|--:|
+  | uniform | 43.6 | 12.0 | 15.3 | 16.8 |
+  | uniform + mask | 40.1 (-3.5) | 11.5 | 14.5 | 21.6* |
+  | ERB | 46.8 | 12.3 | 14.9 | 20.7 |
+  | ERB + mask | 36.1 (-10.7) | 12.3 | 14.6 | 19.8* |
+
+  \* the soup 64k mask rows underspent their target (the search saturated, below); they score
+  high partly by writing fewer bytes, which is why they appear in the as-reported section and
+  not in any delta column.
+
+  Plus the cells the rate search could not match, reported as they are: `soup15` 64k pyramid,
+  uniform+mask scored 23.3 at 107.6 kbit/s against 21.8 at 126.2 - more quality for 15% fewer
+  bytes, and that only happened because the arm underspent its target. The search saturates
+  (`budget 32768` on those rows) whenever thresholds crowd levels: extra planes buy nothing, so
+  the arm cannot reach 64 kbit/s per channel at all. Where the mask wins fairly, it wins in exactly
+  that shape - equal or better quality under-spent: `soup15` 32k, flat+pyramid 17.4 against 16.4
+  for 3% fewer bytes, ERB+pyramid 17.5 against 16.9.
+
+  Why it loses on tones, measured rather than guessed (`_probe_thr.py`, `_probe_floor.py`): the
+  band model lifts the median threshold +57.6 dB over the bin model and closes 84% of bands
+  against the bin model's 24%. Half is the ATH floor as coded at `spl_ref=96` - lifting it 120 dB
+  recovers ~4 dB - but a 10x weaker scale recovers only 0.8 dB, and `scale .05` with the ATH off
+  is *still* 5 dB down. The loss lives in the spread, not in strength or the floor: every band is
+  a masker, so on tonal frames the skirts of the loud bands close neighbours the bin model would
+  still buy. Calibrating scale is not the fix the sweep rules it out; an excitation shape that
+  spares near-maskers would be, and nobody has made that pay yet.
+
+  Not default, on purpose, and not listened to. Under shipping defaults (flat + MS) nothing has
+  moved: the flag-off byte check proves the old files are the old files.
+
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
   reader and a new flag yet. If real entropy over the shape distribution is ever bought, that

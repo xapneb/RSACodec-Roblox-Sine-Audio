@@ -560,6 +560,15 @@ def main():
                          "and mask fields against 16 and spends the saving on coefficients, where "
                          "it buys more than the frequency resolution it gives up. 16 is what every "
                          "file before this had, for A/B against an old stream")
+    ap.add_argument("--erb-mask", dest="erb_mask", action="store_true",
+                    help="run the masking model in the ERB band domain instead of the bin domain: "
+                         "band excitation on a one-ERB grid, asymmetric Glasberg-Moore skirts, a "
+                         "tonality offset from spectral flatness, floored at the absolute threshold "
+                         "of hearing. The allocator is untouched - it already prices a bit as level "
+                         "minus threshold, so the model spends by signal-to-masker ratio through the "
+                         "fields it already writes. Encoder only, like --temporal-mask: the decision "
+                         "lands in b, which is already in the file, so no header bit and no old file "
+                         "moves. Combine with either geometry")
     ap.add_argument("--erb-bands", dest="erb_bands", action="store_true",
                     help="place the scalefactor bands on the ERB-rate axis instead of one uniform "
                          "width. The step is what a flat grid cannot buy: 32 bins are about five "
@@ -697,6 +706,13 @@ def main():
     phase = ["encode"]
 
     psycho = not args.blind
+    if args.erb_mask:
+        if args.blind:
+            raise SystemExit("--erb-mask with --blind asks for a masking model and no masking. "
+                             "One or the other, not both")
+        psycho = "erb"
+        print("   ERB-domain mask (encoder side only; nothing in the header says which model "
+              "made the decisions)", flush=True)
     r3.TEMPORAL_MASK = float(args.temporal)
     if args.ms is None:
         args.ms = nch == 2

@@ -396,6 +396,123 @@ def band_widths(n_coefs, sr, erb=False, width=None):
     return np.diff(edges).astype(np.int64)
 
 
+# ---------------------------------------------------------------- absolute threshold
+#
+# The same measured table _ref_codec.py keeps: a table because analytic hearing curves diverge
+# at the top and read as HF rolloff, and _ref's comment records exactly that wreck. It was
+# removed from this file once (the curve used to slide every threshold) and it comes back here
+# only where it has a defined job: as a floor under the ERB-domain mask, never as a weighting.
+# spl_ref is the assumption about playback level again - full scale plays at that many dB SPL -
+# so the floor says "this codec is listened to loud", not "this band is quiet".
+_ATH_HZ = np.array([20.0, 31.5, 50.0, 100.0, 200.0, 300.0, 500.0, 1000.0, 2000.0, 3000.0,
+                    4000.0, 5000.0, 6000.0, 8000.0, 10000.0, 12500.0, 16000.0])
+_ATH_SPL = np.array([72.0, 54.0, 40.0, 27.0, 17.0, 12.0, 7.0, 3.0, 1.0, -1.0,
+                     1.0, 4.0, 8.0, 15.0, 24.0, 36.0, 60.0])
+
+
+def ath_dbfs(n_coefs, sr, spl_ref=96.0):
+    """Absolute threshold of hearing, in dBFS for this file's axis.
+
+    The table is ISO-226-shaped and flat above 16 kHz; a full-scale sample is assumed to play
+    back at spl_ref dB SPL, and that is the number to argue with, not the curve."""
+    hz = np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), _ATH_HZ[0])
+    return np.interp(hz, _ATH_HZ, _ATH_SPL) - spl_ref
+
+
+# Band edges for masking, at one ERB per band. The coding grid spends three; the mask model
+# wants the auditory filter's own width, and no coding constraint applies to it. Derived from
+# (n_coefs, sr) alone, cached because a full file asks for the same grid thousands of times.
+_MASK_DZ = 1.0
+_MASK_EDGES_CACHE = {}
+
+
+def _mask_band_edges(n_coefs, sr, dz=_MASK_DZ):
+    key = (int(n_coefs), float(sr), float(dz))
+    edges = _MASK_EDGES_CACHE.get(key)
+    if edges is None:
+        edges = erb_band_edges(n_coefs, sr, dz=dz, maxw=10 ** 9, minw=1)
+        _MASK_EDGES_CACHE[key] = edges
+    return edges
+
+
+# Clip for the geometric mean, as a fraction of the band mean. A geometric mean over silence
+# collapses: the numerical floor (1e-30) drags it down regardless of what the loud bins are, and
+# every band reads tonal, which puts +3 dB on the noise frame this offset is supposed to see
+# through. Clipping at a thousandth of the band's own mean makes flatness a measure of
+# *contrast* - noise bins sit at the mean, one bin of tone sits far above the clip - and keeps
+# the index continuous in between. It also makes flatness work inside a one-bin band, which an
+# absolute floor never does, and that is why the window is the band itself and not a wider
+# slice of the spectrum: a window padded with silence asks the wrong question, "is there
+# anything near here", and answers it with "no" in every band. This clip was measured as a
+# bug, not reasoned around: with it absent, a white-noise masker masked like a sine.
+MASK_TONE_FLOOR = 1e-3
+
+
+def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
+                tone_db=3.0, noise_db=3.0, dz=_MASK_DZ):
+    """
+    Simultaneous-masking threshold in the ERB band domain instead of the bin domain.
+
+    The bin model (`mask_db`) picks peaks one bin at a time and drags their skirts across the
+    axis. That is one step short of the auditory periphery: the ear sums the excitation inside
+    a critical band before it masks anything, and where a spectrum is flat, no bin is a peak
+    and the bin model goes quiet on exactly the noisy frames the periphery is best at hiding.
+    Here every band is a masker, the masker is a band power and not a bin, and the whole model
+    is four steps:
+
+    1. excitation per band = the band's power, on a one-ERB grid;
+    2. spread it to the other bands, asymmetrically: 10 dB/ERB upward and 25 dB/ERB downward
+       (Glasberg-Moore, and the same slopes the bin model uses, so the two are comparable);
+    3. a tonality offset per masker - tonal maskers mask harder than noise of equal power. The
+       tonality index is 1 minus the spectral flatness of the band, which is near 1 on a tone
+       and near 0 on noise, so a masker shifts by `tone_db` on a tone and by -`noise_db` on
+       noise. Flatness inside a band is the whole question, but only measured with the clip
+       below: a raw geometric mean says "tonal" for every band that has anything silent in it,
+       including a one-bin band with one noise bin in it;
+    4. self is excluded, same as the bin model: a masker that raises its own band's threshold
+       zeroes its own loudest bins, which is documented as the most destructive mistake here.
+
+    The result is broadcast back over bins, and the allocator stays exactly where it is: the
+    price it pays per bit is level minus threshold, so handing it a band-domain threshold is
+    how this spends by signal-to-masker ratio without a new allocator. `scale` is the same
+    masking efficiency the bin model calibrated (15%), so the two arms differ in domain and
+    not in strength.
+    """
+    edges = _mask_band_edges(n_coefs, sr, dz)
+    X2 = np.atleast_2d(Xdb)
+    was1d = Xdb.ndim == 1
+    p = 10.0 ** (X2 / 10.0)
+    lo = edges[:-1]
+    hi = edges[1:]
+    pw = np.add.reduceat(p, lo, axis=1)                      # band power, (frames x bands)
+    tau = np.zeros(pw.shape, np.float64)
+    for j in range(len(lo)):                                # one band at a time, about 46 loops
+        win = p[:, lo[j]:hi[j]]
+        am = np.maximum(win.mean(axis=1), 1e-30)
+        gm = np.log(np.maximum(win, (MASK_TONE_FLOOR * am)[:, None])).mean(axis=1)
+        tau[:, j] = 1.0 - np.exp(np.minimum(gm - np.log(am), 0.0))   # flatness -> tonality
+    pwr_db = 10.0 * np.log10(np.maximum(pw, 1e-30))
+    masker_db = pwr_db + tone_db * tau - noise_db * (1.0 - tau)
+
+    # Asymmetric skirts as a matrix, not a cumsum: at one ERB per band there are about 25 of
+    # them, and the matrix is exact by definition where the rank-1 trick assumed a linear
+    # spacing. Distances are in ERB-rate, the one axis both models share.
+    z = _erb_rate(n_coefs, sr)[(lo + hi) // 2]               # z at each band's centre bin
+    d = z[None, :] - z[:, None]                              # masker j minus probe i
+    # Maskers BELOW a probe mask UPWARD, and that skirt is the shallow one: same convention as
+    # mask_db, where d = z_probe - z_masker > 0 takes spread_up. With d read the other way the
+    # matrix flips the two slopes and a tone hides its upper neighbours at 25 dB/ERB.
+    att = np.where(d >= 0.0, spread_down * d, spread_up * (-d))
+    W = 10.0 ** (-0.1 * att)
+    np.fill_diagonal(W, 0.0)
+    exc = (10.0 ** (masker_db / 10.0)) @ W.T
+    exc_db = 10.0 * np.log10(np.maximum(exc, 1e-30)) + 10.0 * np.log10(scale)
+    out = np.empty(X2.shape, np.float64)
+    for j in range(len(lo)):
+        out[:, lo[j]:hi[j]] = exc_db[:, j:j + 1]
+    return out[0] if was1d else out
+
+
 def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, spl_ref=96.0, **kw):
     """
     The highest noise level that stays masked at each coefficient of one frame, or of a stack
@@ -403,16 +520,24 @@ def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, spl_ref=96.0, **kw):
     Where no masker reaches, the curve falls away and `QUIET_FLOOR_DBFS` takes over.
 
     psycho=False is the blind arm: the same flat floor and no frequency masking, so allocation
-    follows level alone. spl_ref is accepted and ignored. It used to slide a hearing curve,
-    and that curve is gone.
+    follows level alone. psycho=True is the shipping bin-domain mask and writes the same bits it
+    always wrote. psycho="erb" runs the band-domain model, `mask_db_erb`, over a floor taken to
+    be the absolute threshold of hearing rather than the quiet floor; it is the only mode that
+    uses spl_ref, and the only one whose name says which mask reached the file.
     """
-    del spl_ref
     if n_coefs is None:
         n_coefs = A_db.shape[-1]
+    erb = str(psycho).lower() == "erb"
     floor = np.full(n_coefs, QUIET_FLOOR_DBFS)
     if not psycho:
+        del spl_ref
         return np.broadcast_to(floor, A_db.shape).copy() if A_db.ndim > 1 else floor.copy()
-    m = mask_db(A_db, sr, n_coefs, **kw)
+    if erb:
+        m = mask_db_erb(A_db, sr, n_coefs, **kw)
+        floor = np.maximum(ath_dbfs(n_coefs, sr, spl_ref), QUIET_FLOOR_DBFS)
+    else:
+        del spl_ref
+        m = mask_db(A_db, sr, n_coefs, **kw)
     m = np.atleast_2d(m) if A_db.ndim > 1 else m
     if A_db.ndim > 1 and TEMPORAL_MASK > 0.0:
         m = m - _attack_cut(A_db, TEMPORAL_MASK)[:, None]

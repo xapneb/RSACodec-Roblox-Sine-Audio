@@ -133,6 +133,10 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     # about to read is to read the command line that wrote it. Passing a flag the CLI did not
     # use is what makes an encoder-only claim testable: same input, both shapes of the story.
     refine = "--pvq-refine" in extra
+    # Like refinement, the mask model is an encoder-side decision with no header bit, so the
+    # command line is the only place that knows it ran. Leaving psycho=True here would re-encode
+    # the file with the shipping bin mask and call the comparison a round trip.
+    psycho = "erb" if "--erb-mask" in extra else True
     n_samp = x.shape[0]
     width = hdr["width"]
     # Both modules keep the band width in a module global that their `main()` sets, and importing
@@ -177,7 +181,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     recons, decs = [], []
     got_mask = None
     for c in range(nch_x):
-        p, rc = enc.encode_channel(As[c], sr, budget, psycho=True, fill=fill, mode=mode,
+        p, rc = enc.encode_channel(As[c], sr, budget, psycho=psycho, fill=fill, mode=mode,
                                    shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
                                    pvq_refine=refine,
                                    ms=(mask if ms and c == 0 else None))
@@ -387,6 +391,17 @@ try:
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 erb+pvq+refine: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 erb+pvq+refine   *** {str(e)[:200]}")
+
+# The ERB-domain mask is encoder-only in exactly the way refinement is: it changes which bands
+# the waterfill opens, and the file carries nothing that says which model opened them. This arm
+# proves the same decoder reads those decisions, and the gate re-encodes with psycho="erb" so
+# the claim is about the format and not about which mask happened to be configured.
+try:
+    one(FIXTURES[0][0], 24, extra=("--pvq", "--erb-mask"), tag="-pvq-mask",
+        name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 pvq+mask: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 pvq+mask   *** {str(e)[:200]}")
 
 # The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
 # appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder
