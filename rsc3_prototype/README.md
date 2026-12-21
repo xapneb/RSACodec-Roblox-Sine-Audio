@@ -710,8 +710,113 @@ trick that costs side info is charged **inside** the budget or the comparison do
   than deleted, because both measured the mechanism and not the curve. `test_stream` is green,
   `test_roundtrip` is clean but INCOMPLETE on the substitute fixture, which is the accepted form and
   not a pass, and its `-pvq-mask-loose` arm now runs `--erb-open` only. `perf_check.py` still cannot
-  run: this checkout lacks `bench20.wav`. Nobody has listened to any of this, including the +4.1 dB,
-  and on `cat15` that number is the one to trust least until somebody does.
+   run: this checkout lacks `bench20.wav`. Nobody had listened to any of this when the +4.1
+   dB was quoted, and the first listening on that arm was the 240 s `cat.wav` run below, which
+   found a level bug rather than a quality claim. That is why the same table is now quoted
+   with a level column beside it.
+
+- **The absolute threshold's removal turned up a bug older than the mask, and the bug is what
+  listening found.** The first listening on any mask arm was the shipping arm on 240 s of `cat.wav`
+  at 32 kbit/s, and it came back as "a weird tone at the start that made me go deaf". That was a
+  bug report and not a preference. The file's own line said `output peak +21.67 dBFS playback gain
+  -21.67 dB`; the decode peaks at +0.00 dBFS at sample 3071 (64 ms) where the source is digital
+  zero, and the first half-second of it measures −16 dBFS RMS against a source at −240. Everything
+  real in the file sits about 21 dB below the artifact, which is what the stored gain did to it.
+
+  The mechanism is a comparison between two numerical guards, and no signal in it. `band_bits`
+  prices a pyramid band at `20 log10` of its L2 and guards that L2 with `1e-30`, so **an empty band
+  reads as −300 dBFS**. A mask with no floor under it answers its own `1e-30` power clamp, and
+  lands near −308 where there is nothing at all. The legality test is
+  `legal = (thr < level) & (A > thr)`, so the band is legal: −300 > −308. In a frame with nothing
+  better on offer the rank cut spends its planes on bands that contain nothing, and `_choose_bands`
+  then finds `energy == 0`, marks the row not live, leaves the exponent at **0**, and pays the
+  band `q = 2**(b-1)` anyway; the placer's fallback `y[sum(y)==0, 0] = 1` puts one pulse there, and
+  `q * 2**(E-b)` comes out at exactly 1/2.
+
+  `_silence_probe.py` runs this as a gate, this tree against the tree that shipped the bug
+  (`RSC_PREV=a444d35`), on `_cat15.wav`, and the two columns disagree about everything:
+
+  | arm, 32 kbit/s | this tree | `a444d35` |
+  |---|---|---|
+  | erb mask, shipping flags | 65.61 kbit/s total, 41.49 dB, peak −6.1 dBFS, gain +0.0, head −240 dBFS | 64.84 kbit/s, **0.48 dB**, peak **+24.1 dBFS**, gain −24.1 dB, head **+0.0 dBFS** |
+  | erb mask, `--erb-open 18` | 64.80 k, 42.55 dB, head −240 | 65.86 k, 0.48 dB, head +0.0 |
+  | bin mask (no `--erb-mask`) | 64.80 k, 44.47 dB, head −240 | 64.80 k, 44.47 dB, head −240 |
+
+  Read the middle column as *garbage*, not as loud: the artifact ate every bit of the frame, so the
+  arm's own quality number is 0.48 dB, and the rate is only 1% lower. The bin arm is identical in
+  both trees, which is the control: it never had this for one reason,
+  `max(QUIET_FLOOR_DBFS, mask)` puts −120 in that comparison, and −300 > −120 is false. **The floor
+  was not doing loudness work in those frames; it was keeping the encoder's own silence marker below
+  the legality test.** That is the honest form of the "no floor" argument now, and it is why the fix
+  is a price and not a threshold: `band_bits` puts an empty band at `NO_LEVEL_DB` (-1.0e9), where no
+  bit in it can ever win a frame, and the ear-filter share sees a clamped level so an empty band
+  cannot drag its filter's rank down. No header change, no bitstream change, and every mask-off path
+  is untouched - 15 cells of the flag-off encode against `bd32826` still come back identical,
+  0 of 15 differing.
+
+  Then the same command, both trees, on the file that hurt. `_cat15.wav` is the same material and
+  shows the same split on a 15 s cut, so this is not about the length of the run - but the run is
+  what somebody actually listened to, so it is measured on samples and not on the encoder's word.
+  Both trees ran `cat.wav` at 32 kbit/s with the shipping flags, and the check is the decoder's own
+  samples: the region that matters is 0.83 s long, and every sample of it is more than one block
+  away from anything the source had, which is what separates the allocator from the overlap window.
+
+  | `cat.wav`, 240 s, 32 kbit/s | before-tree `a444d35` | this tree |
+  |---|---|---|
+  | what the encoder says about level | peak **+21.67 dBFS**, stored gain **−21.67 dB** | peak −0.27 dBFS, stored gain +0.00 (under the ceiling, left alone) |
+  | decode peak, and where | +0.0 dBFS at **0.064 s** | −0.3 dBFS at 236.963 s (real content) |
+  | the 0.83 s of unreachable silence | +0.0 dBFS | **−240 dBFS** |
+  | rate | 67.32 kbit/s total | 69.46 kbit/s total |
+
+  So the artifact was never in the loud material and never in a file that "starts quiet": it is in
+  the part of a real clip where the source is digital zero, and it is at the top of the file. After
+  the fix the decode's own level matches its source region by region - auditing the 240 s decode
+  against the source (1959 silent regions longer than 5 ms, 1.04 s total) finds no region where the
+  decoder put sound where the source had none, and the whole-file loudness agrees to 0.3 dB
+  (−17.1 dBFS RMS against −16.9). What is left inside those regions is the overlap window ramping
+  material in over one block, a property of the transform that is present in every arm, fixed and
+  broken alike.
+
+  What this does *not* take back is the matched-bitrate table, which is now measured with a level
+  column next to it. `_ab_tree.py` prints the decoded peak and the opening against the source on
+  every row, and after the fix the three headline columns are `cat15hf` 25.09 vs 23.27 dB (**+1.82**,
+  100.0% of bits), `soup15` 20.27 vs 19.53 (**+0.74**, 100.0%), `cat15` 41.48 vs 37.37 (**+4.11**,
+  99.9%), all with the opening at −240 dBFS - true silence, not a quiet tone. So the removal's claim
+  survived its own worst bug. It survived it once, on a ruler that was blind to that bug.
+
+  The blindness is worth its own paragraph, because it is how a 30 dB level error read as quality.
+  `audible_db` pools: `signal_power / audible_error`, summed over frames. An artifact that lives
+  where the source had nothing adds its error to the numerator's denominator while the *loud*
+  material elsewhere supplies all the signal power, so a file that is mostly artifact can score
+  several dB better than a file that is correct. `cat15`'s +4.1 dB was quoted from exactly such a
+  file, whose own ES in that state was −15.67 dB. Two instruments changed so the next one cannot
+  hide: every dB column in `_ab_tree.py` now carries a level column, and `_silence_probe.py` walks
+  material that starts in silence through both trees and three arms and **exits nonzero** when a
+  decode puts sound where the source had none.
+
+- **`budget` is a plane count, not a rate, and that was worth two numbers to write down.** The
+  column that a rate search picks is how many bit-planes deep the ranks are allowed to go, and the
+  file's bits live mostly in the shape field those planes select - so `budget 38 b/f` next to
+  `pvq 1389 b/f` is not a contradiction, it is two different quantities printed side by side, and
+  only the second one is money. Measured on `_cat15.wav` (all arms ERB+pyramid+mask, per channel):
+  30 planes → 16.55 kbit/s, 34 → 19.46, 36 → 21.01, 38 → 22.71, 40 → 24.21; the search for 32
+  not a number to quote. What is genuinely unresolved is how well the dial holds on long files, and
+  it is not great: the search fits on five runs of 48 frames, and `cat.wav` at 32 kbit/s comes out
+  +2.5% over target at 15 s, +3.0% at 60 s and **+8.5% at 240 s** (34.73 kbit/s per channel), with
+  the chosen plane count falling from 50 to 38 as the file gets longer. Same file, same command,
+  three different amounts of money. Nothing to do with the mask, and worth its own fix.
+
+- **Silence is now an assertion, and it needed one.** `test_roundtrip.py` got a `-lead` case: the
+  fixture with 1.5 s of digital silence in front of it, encoded on the erb/pyramid arm and checked
+  for staying silent to −80 dBFS. Whether that case is worth its runtime was measured and not
+  assumed - the same encode under the old price puts **+24.1 dBFS** in the checked region, and under
+  the current price the same region is **digital silence**, at the same budget. One number had to be
+  paid for first: the synthesis window reaches *backwards* into the lead, so the last block of any
+  quiet opening is the transform and not the allocator. Measured: a tone starting at 1.5 s first
+  appears 2368 samples early, 49 ms, and before that the opening is exactly zero. A level assertion
+  that does not know that number asserts the shape of the window and fails for the wrong reason,
+  which is what the first version of this case did.
+
 
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing

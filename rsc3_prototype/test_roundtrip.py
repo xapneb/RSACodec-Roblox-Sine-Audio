@@ -10,7 +10,10 @@ number, not an error. So this asserts two things:
      (to float rounding, not to a tolerance - if this is not ~1e-15 the decoder is doing its
      own arithmetic and the format is a lie);
   2. the decoder's ES against the original matches the encoder's reported ES. That is the
-     number that goes in the README, and it means nothing until the other side proves it.
+     number that goes in the README, and it means nothing until the other side proves it;
+  3. on material that opens in silence, that silence is still silent in the decode. The two
+     above are checks on bits, and the one failure that hurt someone passed both: the level
+     was the only thing wrong with the file, and it was wrong by 30 dB.
 
 Both a comfortable and a desperate bitrate run here, because the desperate one is where the
 grammar is most stressed and where a wrong field width survives longest.
@@ -72,7 +75,23 @@ def es(y, x, n2, sr):
     return 10 * np.log10(float(np.mean(a ** 2)) / max(float(np.mean((a - b) ** 2)), 1e-300))
 
 
-def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
+def quiet_lead(src, out, secs=1.5):
+    """The same fixture with silence bolted in front of it, which is the shape a real clip has
+    when it starts quiet - and the only input that puts an *empty* band in front of the allocator.
+    Material that merely starts quiet is not enough to hit that: a band with any energy in it gets
+    an exponent and a direction, and the failure needs a band with neither."""
+    x, sr = read_wav(lab(src))
+    lead = np.zeros((int(secs * sr), x.shape[1]), np.float64)
+    w = wave.open(out, "wb")
+    w.setnchannels(x.shape[1])
+    w.setsampwidth(2)
+    w.setframerate(sr)
+    w.writeframes(np.round(np.vstack([lead, x]) * 32767.0).astype("<i2").tobytes())
+    w.close()
+    return out, sr, lead.shape[0]
+
+
+def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0):
     # The fixture list's short name is what goes in a failure message; `src` is a path, and on a
     # clone with no lab it is a long absolute one.
     label = name if name is not None else src
@@ -245,6 +264,29 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
         FAILS.append(f"{label}@{kbps}: decoded {len(y)} < input {len(x)}")
     if float(np.sqrt(np.mean(y[-6 * n2:] ** 2))) < 1e-9:
         FAILS.append(f"{label}@{kbps}: decoded output is all zeros")
+    # Silence must stay silent. This is the one check on this page that is about loudness rather
+    # than bits, and it is here because a bug that only shows up as level passed every other check
+    # on this page: on the erb-mask arm an empty band was priced at the log guard (1e-30 reads as
+    # -300 dBFS), found legal by a mask allowed to fall below it, bought with planes, and rebuilt
+    # by the placer's forced pulse at the gain of an exponent that had never been computed - a
+    # half-scale comb across the opening, while the encoder's own ceiling logic stored a playback
+    # gain and reported a file that was merely 21 dB too quiet everywhere else.
+    if quiet > 0.0:
+        # Everything the synthesis window cannot reach: a block is N2 samples long, and content
+        # that begins at t is already in the reconstruction N2/sr before t, so the last block of a
+        # quiet lead is the window and not the allocator. Measured on this codec - a tone starting
+        # at 1.5 s first appears 2368 samples early, 49 ms, and before that the lead is exactly
+        # zero (-240 dBFS) - so one whole block is the safe figure to exclude.
+        n_q = max(int(quiet * sr) - n2, sr // 10)
+        got = float(np.abs(y[:n_q]).max())
+        src = float(np.abs(x[:n_q]).max())
+        if src > 1e-9:
+            FAILS.append(f"{label}@{kbps}: the fixture's quiet lead is not quiet, so this case "
+                         f"checks nothing")
+        elif got > 1e-4:
+            FAILS.append(f"{label}@{kbps}: {n_q / sr:.2f} s of digital silence decoded to "
+                         f"{20 * np.log10(max(got, 1e-12)):+.1f} dBFS peak - the allocator is "
+                         f"paying for bands that contain nothing")
     return enc_es
 
 
@@ -420,6 +462,19 @@ try:
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 pvq+mask-loose: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 pvq+mask-loose   *** {str(e)[:200]}")
+
+# Material that starts in silence, on the arm the band-domain mask ships with. A fixture that only
+# starts *quiet* would not hit this: it takes a band with nothing in it at all, and the first frames
+# of a clip that opens on silence are the only place in real material that reliably has one.
+try:
+    lead_path = os.path.join(HERE, "_rt_lead.wav")
+    quiet_lead(FIXTURES[0][0], lead_path)
+    one(lead_path, 32, extra=("--erb-bands", "--pvq", "--erb-mask", "--pvq-refine",
+                              "--no-fill", "--no-fill-shape"), tag="-lead", quiet=1.5,
+        name=FIXTURES[0][1] + "+lead")
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@32 quiet lead: {e}")
+    print(f"  {FIXTURES[0][1]}  target 32 lead   *** {str(e)[:200]}")
 
 # The pyramid field is the shipped rate-and-quality path, and no case here asked for it: `--pvq`
 # appeared in none of them, so the strongest gate in the directory was proving a grammar the encoder

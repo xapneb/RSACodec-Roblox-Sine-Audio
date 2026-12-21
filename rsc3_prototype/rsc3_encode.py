@@ -288,6 +288,12 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
     return solve(target_bpf / ratio)
 
 
+# The price an empty band is put at in the pyramid rank, in dB. It is not a threshold and not a
+# floor: there is no signal there to compare with the mask, so the only rule that holds is that
+# no bit in it can ever win a frame.
+NO_LEVEL_DB = -1.0e9
+
+
 def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
     """
     Depth of each band.
@@ -309,8 +315,18 @@ def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
     if thr is None:
         thr = r3.threshold_dbfs(A_db, sr, nc, psycho=psycho)
     A3 = band_stack(A, WIDTH)
-    l2 = np.sqrt(np.maximum((A3 ** 2).sum(axis=-1), 1e-30))
-    level = 20.0 * np.log10(l2)
+    sq = (A3.astype(np.float64) ** 2).sum(axis=-1)
+    l2 = np.sqrt(np.maximum(sq, 1e-300))
+    # A band with nothing in it has no level, and the guard that keeps log(0) finite is not a
+    # measurement. Read as -300 dBFS it is louder than a mask that is allowed to fall below it, and
+    # then a silent frame - or any frame whose empty bands price under the rest - finds those bands
+    # legal, buys them with planes it has no reason to spend, and hands the placer a band with no
+    # direction to place a pulse in. What that decodes to is not quiet: the placer's forced single
+    # pulse carries the gain of a band whose exponent was never computed, because there was no
+    # energy to compute it from, and on material that starts in silence that is a tone at full
+    # scale. So an empty band is priced below anything that exists, and its power only enters the
+    # price when it is actually power.
+    level = np.where(sq > 0.0, 20.0 * np.log10(l2), NO_LEVEL_DB)
     thr_b = st.band_padded_min(band_stack(thr, WIDTH), BW)
     share = None
     if psycho:
@@ -321,7 +337,7 @@ def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
         # finding, it is a regression. So the flat path keeps its own arithmetic.
         hz = ((np.arange(nb) + 0.5) * WIDTH * float(sr) / (2.0 * nc) if EDGES is None
               else st.band_centres(EDGES, sr, 2 * nc))
-        share = r3.ear_filter_share_db(level, hz)
+        share = r3.ear_filter_share_db(np.maximum(level, -280.0), hz)
     b = r3.waterfill_select(level, thr_b, np.maximum(level, thr_b), budget, share_db=share)
     return np.clip(b.astype(np.int64), 0, st.MAX_BITS)
 

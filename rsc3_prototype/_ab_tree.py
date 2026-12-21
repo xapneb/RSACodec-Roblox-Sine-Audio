@@ -52,7 +52,21 @@ def run(tree, wav, budget, tag):
         agg += s
     os.remove(out)
     os.remove(dec)
-    return len(blob) * 8 / (x.shape[0] / sr) / 1000.0, 10 * np.log10(agg / max(ae, 1e-300)), blob
+    # The level, on the samples the decoder wrote, not on what the file claims. The dB column above
+    # is pooled against signal power, so an artifact that lives where the source was silent is
+    # diluted by the loud material elsewhere and a bad arm can score well. Measured here: _cat15
+    # with the empty-band bug shipped a half-scale tone in its opening and read 4 dB better than a
+    # tree that wrote silence there. So no column of this table may be quoted without this one.
+    m = np.abs(y).max(axis=1) if y.ndim > 1 else np.abs(y)
+    head = int(max(sr // 10, 1))
+    rate = len(blob) * 8 / (x.shape[0] / sr) / 1000.0
+    pk = 20 * np.log10(max(m.max(), 1e-12))
+    hd = 20 * np.log10(max(m[:head].max(), 1e-12))
+    src = 20 * np.log10(max(np.abs(x[:head]).max(), 1e-12))
+    over = hd - src if src > -239 else hd
+    lvl = (f"peak {pk:+6.1f}dBFS  opening "
+           + (f"{over:+5.1f} dB over source" if src > -239 else f"{hd:+6.1f}dBFS in silence"))
+    return rate, 10 * np.log10(agg / max(ae, 1e-300)), blob, lvl
 
 
 def main():
@@ -63,15 +77,18 @@ def main():
             print(f"== {wav}: missing, skipped")
             continue
         print(f"== {wav}   before vs after (working tree)")
+        print(f"   the dB column is audible_db, pooled against signal power: it can be fooled by"
+              f" an artifact in a quiet passage, so the level column is what says whether the"
+              f" number means anything")
         for b in BUDGETS:
-            r_a, d_a, b_a = run(CUR, wav, b, "_a")
-            r_b, d_b, b_b = run(prev, wav, b, "_b")
+            r_a, d_a, b_a, l_a = run(CUR, wav, b, "_a")
+            r_b, d_b, b_b, l_b = run(prev, wav, b, "_b")
             verdict = ("identical" if b_a == b_b else
                        (f"{sum(x != y for x, y in zip(b_a, b_b))} B differ, same size"
                         if len(b_a) == len(b_b) else f"{len(b_b)} -> {len(b_a)} B"))
-            print(f"   budget {b:>5}: before {r_b:8.2f}k {d_b:6.2f} dB   after {r_a:8.2f}k "
-                  f"{d_a:6.2f} dB   {verdict}", flush=True)
-        base_rate, base_db, _ = run(prev, wav, 1024, "_h")
+            print(f"   budget {b:>5}: before {r_b:8.2f}k {d_b:6.2f} dB  {l_b}"
+                  f"\n              after {r_a:8.2f}k {d_a:6.2f} dB  {l_a}   {verdict}", flush=True)
+        base_rate, base_db, _, base_lev = run(prev, wav, 1024, "_h")
         lo, hi = 8, 1024
         if run(CUR, wav, lo, "_l")[0] <= base_rate:
             while hi - lo > 1:
@@ -80,9 +97,10 @@ def main():
                     lo = mid
                 else:
                     hi = mid
-            rate, db, _ = run(CUR, wav, lo, "_r")
+            rate, db, _, lev = run(CUR, wav, lo, "_r")
             print(f"   matched: after @ {lo:>5} b/f = {rate:7.2f}k ({100 * rate / base_rate:5.1f}% "
-                  f"of before) {db:6.2f} dB  vs before {base_db:6.2f} dB   "
+                  f"of before) {db:6.2f} dB  {lev}\n            before {base_db:6.2f} dB  "
+                  f"{base_lev}   "
                   f"{'+' if db - base_db >= 0 else ''}{db - base_db:.2f} dB", flush=True)
         print(flush=True)
 
