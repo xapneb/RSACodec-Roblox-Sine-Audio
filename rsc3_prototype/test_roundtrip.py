@@ -144,8 +144,6 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None):
     # one process and the last arm's loosening is the next arm's silent regression.
     r3.ERB_OPEN_DB = (float(extra[extra.index("--erb-open") + 1])
                       if "--erb-open" in extra else None)
-    r3.ERB_SPL_REF = (float(extra[extra.index("--erb-spl") + 1])
-                      if "--erb-spl" in extra else None)
     n_samp = x.shape[0]
     width = hdr["width"]
     # Both modules keep the band width in a module global that their `main()` sets, and importing
@@ -417,7 +415,7 @@ except Exception as e:
 # re-encode opens different bands than the bytes on disk and the coefficient check below
 # fails for reasons that have nothing to do with the format.
 try:
-    one(FIXTURES[0][0], 24, extra=("--pvq", "--erb-mask", "--erb-open", "18", "--erb-spl", "116"),
+    one(FIXTURES[0][0], 24, extra=("--pvq", "--erb-mask", "--erb-open", "18"),
         tag="-pvq-mask-loose", name=FIXTURES[0][1])
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 pvq+mask-loose: {e}")

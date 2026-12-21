@@ -1,19 +1,20 @@
-"""Why six ceilings write one file: the threshold gates, the waterfill spends.
+"""What raising a masking threshold costs, before spending a single encode on finding out.
 
-`_price_chunk` decides what *may* be bought, as `legal = (thr < level) & (A > thr)`.
-`bits_from_prices` then takes the frame's `budget` highest prices. Lowering the floor converts a
-bin from illegal to legal - that is all it does on its own. Newly legal is also newly *bought*
-only if the bin's price, its band level minus one step, clears the frame's cutoff. Content at
--55 dBFS prices at -55 dB, and a frame spending 64 planes cuts off far above that, so on most
-material a floor that moves by 30 dB writes nothing.
+The encoder decides in two steps that do different jobs. `_price_chunk` gates what may be bought,
+as `legal = (thr < level) & (A > thr)`; `bits_from_prices` takes the frame's `budget` highest
+prices and buys those. So a threshold does not open or close bands at its own rate - it moves
+which prices exist, and the rank cut decides whether that is worth anything. This is the number you
+want before running an arm: at a given planes-per-frame, how many bought prices a threshold change
+actually costs.
 
-Run inside the real path: geometry from `geometry`, band levels from `_band_level_db`, the capped
-arms by patching `ATH_FIT_CEIL` and calling `ath_dbfs` itself. Only the held-16 kHz arm is written
-out, because that curve left the codebase at `ecd16d3` and there is no other way to ask it. It is
-the before-tree, and this is the difference between "measured" and "read out of a worktree".
+Arms are a uniform shift, because that is the shape of every mask dial this codec has - strength,
+openness, a floor - and none of them is a curve worth reconstructing to ask the question. The
+threshold comes from the real model, `threshold_dbfs`, so changing the mask changes this probe's
+input and not its arithmetic.
 
-Fixtures here are the ones git keeps out: `cat15hf` is what makes this answer at all, and
-`_make_bright.py` rebuilds it. A missing fixture is a missing number, not a zero.
+Read the plateau for free: past the plane count where every legal price clears the cutoff the loss
+goes to zero and the budget curve comes back flat. That flatness is not an insensitive model, it
+is this file with its legs cut off, and telling the two apart is the point of the probe.
 """
 import os
 import sys
@@ -28,67 +29,47 @@ N2 = 4096
 MAXB = r3.MAX_BITS_PER_COEF
 STEP = 6.02
 BITS = np.arange(1, MAXB + 1)
-FIXTURES = ("_cat15hf.wav", "_cat15.wav", "_soup15.wav")
-ARMS = ("held16", "cap12", "unheld")
-CEIL = {"cap12": 12.0, "unheld": None}
-
-
-def threshold(kind, n_coefs, sr, spl_ref=96.0):
-    """The floor one arm would have used. `cap32` and the rest of the ceiling ladder are the same
-    call with a different constant, which is the point of putting the cap in the curve."""
-    if kind == "held16":
-        k = np.minimum(np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), 20.0) / 1000.0, 16.0)
-        return (3.64 * k ** -0.8 - 6.5 * np.exp(-0.6 * (k - 3.3) ** 2) + 1e-3 * k ** 4) - spl_ref
-    keep = r3.ATH_FIT_CEIL
-    r3.ATH_FIT_CEIL = CEIL[kind]
-    try:
-        return r3.ath_dbfs(n_coefs, sr, spl_ref=spl_ref)
-    finally:
-        r3.ATH_FIT_CEIL = keep
+SHIFT = (0.0, 6.0, 20.0, 50.0)
+FIXTURES = ("_cat15hf.wav", "_soup15.wav", "_cat15.wav")
+BUDGETS = (16, 64, 256, 1024, 4096)
 
 
 def prices(thr, adb, edges):
-    """The frame's price table, in the encoder's arithmetic: band level floored by the threshold,
-    minus one step per bit, with the legality test applied. -inf is "not buyable"."""
+    """The frame's price table in the encoder's own arithmetic: band level floored by the
+    threshold, one step per bit, with the legality test applied. -inf is not for sale."""
     S = np.maximum(r3._band_level_db(adb, edges), thr)[:, None, :, None]
     A = adb[:, None, :, None]
     T = thr[:, None, :, None]
     lvl = S - STEP * (BITS[None, None, None, :] - 1.0)
-    return np.where((T < lvl) & (A > T), lvl, -np.inf)
+    return np.where((T < lvl) & (A > T), lvl, -np.inf).reshape(thr.shape[0], -1)
+
+
+def bought(flat, budget, ncoefs):
+    """How many planes the rank cut actually buys at this budget."""
+    j = min(int(budget), ncoefs * MAXB - 1)
+    return np.sum(flat > -np.partition(-flat, j, axis=1)[:, j][:, None], axis=1)
 
 
 def main():
     for wav in FIXTURES:
         if not os.path.exists(wav):
-            print(f"== {wav}: missing, skipped (this probe measures, it does not substitute)")
+            print(f"== {wav}: missing, skipped")
             continue
         x, sr = read_wav(wav, 15.0)
         adb = 20 * np.log10(np.maximum(np.abs(r3.amplitude(r3.analyse(x[:, 0], N2)[0], N2)), 1e-30))
         nfr, nc = adb.shape
-        hz = np.arange(nc) * sr / (2 * nc)
-        hi = hz > 10000
-        print(f"== {wav}  {nfr} frames x {nc} bins, {100 * np.mean(hi):.0f}% of bins past 10 kHz")
-        for B in (16, 64, 256, 1024, 4096, 16384):
-            edges, _ = re_.geometry(N2, sr, re_.auto_width(B), erb=True)
-            flat = {}
-            cut = {}
-            best = {}
-            for kind in ARMS:
-                thr = np.tile(threshold(kind, nc, sr), (nfr, 1))
-                f = prices(thr, adb, edges).reshape(nfr, -1)
-                flat[kind] = f
-                j = min(B, nc * MAXB - 1)
-                cut[kind] = -np.partition(-f, j, axis=1)[:, j]
-                best[kind] = f.reshape(nfr, nc, MAXB).max(axis=2)
-            newly = (best["held16"] == -np.inf) & (best["cap12"] > -np.inf)
-            bought = newly & (best["cap12"] > cut["cap12"][:, None])
-            spent = {k: int(np.sum((best[k] > cut[k][:, None]) & np.isfinite(best[k]) & hi[None, :]))
-                     for k in ARMS}
-            print(f"   budget {B:>6}: cutoff {float(np.median(cut['cap12'])):7.1f} dB | newly legal "
-                  f"past 10k {100 * np.mean(newly[:, hi]):5.1f}% | of those bought "
-                  f"{100 * np.mean(bought[:, hi]) if newly[:, hi].any() else 0:5.2f}% "
-                  f"({int(np.sum(bought)):>7} bin-frames) | spends past 10k: held "
-                  f"{spent['held16']:>8} cap12 {spent['cap12']:>8} unheld {spent['unheld']:>8}")
+        thr = np.atleast_2d(r3.threshold_dbfs(adb, sr, nc, psycho="erb"))
+        # One geometry per budget, from the same rule the writer used. A probe that keeps its own
+        # copy of auto_width is how a probe ends up measuring a codec that no longer exists.
+        edge = {b: re_.geometry(N2, sr, re_.auto_width(b), erb=True)[0] for b in BUDGETS}
+        flat = {(sh, b): prices(thr + sh, adb, edge[b]) for sh in SHIFT for b in BUDGETS}
+        print(f"== {wav}  {nfr} frames x {nc} bins   threshold is mask_db_erb")
+        for sh in SHIFT:
+            legal = 100 * np.mean(np.isfinite(flat[(sh, max(BUDGETS))]))
+            loss = {b: np.mean(np.maximum(bought(flat[(0.0, b)], b, nc)
+                                          - bought(flat[(sh, b)], b, nc), 0.0)) for b in BUDGETS}
+            print(f"   +{sh:5.0f} dB: {legal:5.1f}% of prices legal   planes per frame lost:"
+                  + "".join(f" {b}b/f={loss[b]:6.1f}" for b in BUDGETS), flush=True)
         print()
 
 

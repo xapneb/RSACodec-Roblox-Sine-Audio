@@ -398,68 +398,21 @@ def band_widths(n_coefs, sr, erb=False, width=None):
 
 # ---------------------------------------------------------------- absolute threshold
 #
-# The ATH has exactly one job, and it is not weighting: it is the floor under the ERB-domain
-# mask, and nothing else reads it. It slid every threshold once and was removed for that, and
-# _ref's comment records the wreck, so it comes back only as a floor. What it says is no longer
-# the measured table _ref_codec.py still carries - see ath_dbfs for the fit, and for the cap it
-# carries now that the tail past the fit's range is not allowed to do the talking.
+# There is no absolute threshold in this codec, and the reason is a measurement and not a taste.
+# `ath_dbfs` used to be the floor under the ERB-domain mask: a young-adult fit whose last term
+# rises without bound past about 11 kHz, so its authority over the top octaves came from an
+# extrapolation that measured nothing. Bounding it took two commits - holding the frequency
+# argument at 16 kHz, then capping the value at 12 dB SPL - and both measured neutral, because a
+# threshold is a legality test and the waterfill spends by rank, so the only regime where the floor
+# had any say was past the point where every legal bit is bought. That is the same answer the mask
+# itself gave when its strength was swept: in a rate-limited frame the rank cut decides the
+# spending, and the floor is only a list of which bins are allowed to exist.
 #
-# The fit stops being measurement where the measurement stops, and it does not hide that: its
-# last term is a rising tail, so above about 11 kHz the curve is a polynomial with a citation
-# attached. What hearing is standardized at is a table, not this curve - ISO 389-7's reference
-# thresholds, the reference zero ISO 226's zero-phon contour is built from: 13.9 dB SPL at
-# 10 kHz, 13.0 at 11.2, 12.3 at 12.5, 18.4 at 14, 40.2 at 16, 73.2 at 18 kHz. Read out of a
-# published calibration paper's reproduction of that table rather than out of the ISO document,
-# and out of its binaural-free-field column: the same table's other incidence columns sit lower,
-# 10.8 and 4.3 at 12.5 kHz, so this is the least severe reading available and it is not a
-# quotation. Over that stretch the fit says 10.6 / 16.3 / 24.9 / 38.9 / 65.9 / 105.3, so it
-# crosses above audibility near 10.65 kHz and ends up 26 dB high by 16 kHz. At spl_ref=96 that is
-# a threshold of -77 to -30 dBFS: a band under it gets closed on the strength of a term that
-# measured nothing.
-#
-# Holding the frequency *argument* flat above 16 kHz, which is what this file used to do, freezes
-# the shape of the runaway rather than its consequence. The held value is fit(16 kHz) = 65.9 dB
-# SPL, and 65.5 dB of it is that one term, so the curve stayed flat above 16 kHz at a level 26 dB
-# above hearing: the cap held the extrapolation, not the extrapolation's effect. What has to
-# change is the curve's output, and the cap is a level.
-#
-# 12 dB SPL is not a taste: on the column above it is the highest flat level that sits at or below
-# audibility at every frequency from 8 kHz to 18 kHz, where the standard runs from 12.3 to 73.2 dB
-# SPL and its minimum over the stretch is that 12.3. Anything above it leaves the floor somewhere
-# the listener hears, which is what the held curve was doing, and anything below it spends bits the
-# model cannot claim. The knee is the other half of the same argument - the fit bottoms out at the
-# centre of its own -6.5 dB bump, so above it the curve only ever rises, and clamping below it
-# would flatten the LF wall, where a 125 Hz band genuinely does need 72 dB SPL to be heard at all.
-ATH_FIT_CEIL = 12.0
-ATH_FIT_KNEE = 3.3
-
-
-def ath_dbfs(n_coefs, sr, spl_ref=96.0):
-    """Absolute threshold of hearing, in dBFS for this file's axis.
-
-    The young-adult fit, ATH(f) = 3.64 x^-0.8 - 6.5 exp(-0.6 (x - 3.3)^2) + 1e-3 x^4 in dB
-    SPL with x in kHz - the curve as measured on listeners aged twenty-something, no age
-    correction. It replaces the ISO-226-shaped table this file used to carry, and it is a
-    different argument: from about 6 to 13 kHz it sits up to 13 dB lower, which is the band
-    the table spent years closing on HF detail.
-
-    Past about 11 kHz it is not a fit any more, so `ATH_FIT_CEIL` caps what it may ask for: the
-    curve is the ear's shape to 10.5 kHz and a flat line from there, which is the only claim the
-    evidence leaves available. None lets the tail run.
-
-    `spl_ref` is the number to argue with, and it is worth saying why it is the only one left: a
-    full-scale sample is assumed to play back at that many dB SPL, so every dBFS value here is
-    `curve - spl_ref`, and past the ceiling the curve is the cap, so `spl_ref` moves the HF floor
-    one for one - 84, 96, 100 and 108 dB SPL put it near -72.0, -84.0, -88.0 and -96.0 dBFS, and
-    the unclamped fit at 15.9 kHz would have put it near -31.7. That is more authority over the
-    high end than the 6-13 kHz half of this curve has ever been given.
-    """
-    khz = np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), 20.0) / 1000.0
-    curve = (3.64 * khz ** -0.8 - 6.5 * np.exp(-0.6 * (khz - 3.3) ** 2)
-             + 1e-3 * khz ** 4)
-    if ATH_FIT_CEIL is not None:
-        curve = np.where(khz > ATH_FIT_KNEE, np.minimum(curve, ATH_FIT_CEIL), curve)
-    return curve - spl_ref
+# So the list comes from the masking model now. `mask_db_erb` reaches a band with no masker in it
+# through its spread skirts, and `--erb-open` is what stops a masker's skirt closing a band that
+# has signal in it; neither of those needs a loudness scale to be worth anything. `_ref_codec.py`
+# still carries the table it used to use, untouched, because that is what lets "byte-identical"
+# mean something.
 
 
 # Band edges for masking, at one ERB per band. The coding grid spends three; the mask model
@@ -477,13 +430,6 @@ _MASK_EDGES_CACHE = {}
 # threading arguments through them is how a codec grows two masks. None is the shipped model,
 # so setting nothing changes no byte and no decision.
 ERB_OPEN_DB = None
-
-# Playback-level assumption for the ATH floor in the ERB mask, in dB SPL, or None for the
-# 96 dB baked into ath_dbfs. Raising it says "this stream plays louder", which lowers the
-# floor in dBFS and lets quiet bands stay open; the docstring of ath_dbfs says this is the
-# number to argue with, so it earns a knob. Only read by the erb branch - the bin mask and
-# the blind arm never see it, so off is again no byte and no decision.
-ERB_SPL_REF = None
 
 
 def _mask_band_edges(n_coefs, sr, dz=_MASK_DZ):
@@ -579,7 +525,7 @@ def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
     return out[0] if was1d else out
 
 
-def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, spl_ref=96.0, **kw):
+def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, **kw):
     """
     The highest noise level that stays masked at each coefficient of one frame, or of a stack
     of frames. With psycho on, that level is the simultaneous-masking curve from `mask_db`.
@@ -587,29 +533,24 @@ def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, spl_ref=96.0, **kw):
 
     psycho=False is the blind arm: the same flat floor and no frequency masking, so allocation
     follows level alone. psycho=True is the shipping bin-domain mask and writes the same bits it
-    always wrote. psycho="erb" runs the band-domain model, `mask_db_erb`, over a floor taken to
-    be the absolute threshold of hearing rather than the quiet floor; it is the only mode that
-    uses spl_ref, and the only one whose name says which mask reached the file.
+    always wrote. psycho="erb" runs the band-domain model, `mask_db_erb`, over no floor at all:
+    it is the only mode whose threshold is the mask alone, so a band is closed because a louder
+    band is near it and never because of a loudness scale, and the only dial that loosens it is
+    `--erb-open`. The name is what says which mask reached the file.
     """
     if n_coefs is None:
         n_coefs = A_db.shape[-1]
     erb = str(psycho).lower() == "erb"
     floor = np.full(n_coefs, QUIET_FLOOR_DBFS)
     if not psycho:
-        del spl_ref
         return np.broadcast_to(floor, A_db.shape).copy() if A_db.ndim > 1 else floor.copy()
-    if erb:
-        if ERB_SPL_REF is not None:
-            spl_ref = ERB_SPL_REF
-        m = mask_db_erb(A_db, sr, n_coefs, **kw)
-        floor = np.maximum(ath_dbfs(n_coefs, sr, spl_ref), QUIET_FLOOR_DBFS)
-    else:
-        del spl_ref
-        m = mask_db(A_db, sr, n_coefs, **kw)
+    m = mask_db_erb(A_db, sr, n_coefs, **kw) if erb else mask_db(A_db, sr, n_coefs, **kw)
     m = np.atleast_2d(m) if A_db.ndim > 1 else m
     if A_db.ndim > 1 and TEMPORAL_MASK > 0.0:
         m = m - _attack_cut(A_db, TEMPORAL_MASK)[:, None]
-    return np.maximum(floor, m)
+    # The erb arm is the mask alone. The bin arm is floored where the bin model goes quiet on a
+    # frame with no peak to be, which is the only thing that keeps silence from looking legal.
+    return m if erb else np.maximum(floor, m)
 
 
 # ------------------------------------------------------------- temporal mask
@@ -816,7 +757,7 @@ def bits_from_prices(flat, budget_bits, ncoefs, max_bits=MAX_BITS_PER_COEF, sort
     return got.reshape(nfr, ncoefs, max_bits).sum(axis=2).astype(np.int16)
 
 
-def allocate(A, sr, budget_bits, psycho=True, spl_ref=96.0, edges=None, search=False,
+def allocate(A, sr, budget_bits, psycho=True, edges=None, search=False,
              A_db=None, thr=None):
     """
     Bits per (frame, coefficient). A is `amplitude()`-converted coefficients, one row per frame.
@@ -832,7 +773,7 @@ def allocate(A, sr, budget_bits, psycho=True, spl_ref=96.0, edges=None, search=F
     if A_db is None:
         A_db = 20 * np.log10(np.maximum(np.abs(A), 1e-30))
     if thr is None:
-        thr = threshold_dbfs(A_db, sr, n_coefs, psycho, spl_ref)
+        thr = threshold_dbfs(A_db, sr, n_coefs, psycho)
     blevel = _band_level_db(A_db, edges)
     bl = np.maximum(blevel, thr)
     if search:
