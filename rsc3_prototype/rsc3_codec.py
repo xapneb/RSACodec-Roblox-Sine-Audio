@@ -398,25 +398,34 @@ def band_widths(n_coefs, sr, erb=False, width=None):
 
 # ---------------------------------------------------------------- absolute threshold
 #
-# The same measured table _ref_codec.py keeps: a table because analytic hearing curves diverge
-# at the top and read as HF rolloff, and _ref's comment records exactly that wreck. It was
-# removed from this file once (the curve used to slide every threshold) and it comes back here
-# only where it has a defined job: as a floor under the ERB-domain mask, never as a weighting.
-# spl_ref is the assumption about playback level again - full scale plays at that many dB SPL -
-# so the floor says "this codec is listened to loud", not "this band is quiet".
-_ATH_HZ = np.array([20.0, 31.5, 50.0, 100.0, 200.0, 300.0, 500.0, 1000.0, 2000.0, 3000.0,
-                    4000.0, 5000.0, 6000.0, 8000.0, 10000.0, 12500.0, 16000.0])
-_ATH_SPL = np.array([72.0, 54.0, 40.0, 27.0, 17.0, 12.0, 7.0, 3.0, 1.0, -1.0,
-                     1.0, 4.0, 8.0, 15.0, 24.0, 36.0, 60.0])
+# The ATH has exactly one job, and it is not weighting: it is the floor under the ERB-domain
+# mask, and nothing else reads it. It slid every threshold once and was removed for that, and
+# _ref's comment records the wreck, so it comes back only as a floor. What it says is no longer
+# the measured table _ref_codec.py still carries - see ath_dbfs for the fit, and for why the
+# tail past its measured range is held rather than trusted.
+# The fit is only a fit over the range it was measured on. Its last term is a rising tail and
+# outside that range it runs away (160 dB SPL at 20 kHz), which would close every band above
+# Nyquist/1.4 as a decision the measurement never made. Holding the frequency argument flat
+# above the edge says nothing about the tail rather than trusting it; None extrapolates.
+ATH_FIT_HI = 16000.0
 
 
 def ath_dbfs(n_coefs, sr, spl_ref=96.0):
     """Absolute threshold of hearing, in dBFS for this file's axis.
 
-    The table is ISO-226-shaped and flat above 16 kHz; a full-scale sample is assumed to play
-    back at spl_ref dB SPL, and that is the number to argue with, not the curve."""
-    hz = np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), _ATH_HZ[0])
-    return np.interp(hz, _ATH_HZ, _ATH_SPL) - spl_ref
+    The young-adult fit, ATH(f) = 3.64 x^-0.8 - 6.5 exp(-0.6 (x - 3.3)^2) + 1e-3 x^4 in dB
+    SPL with x in kHz - the curve as measured on listeners aged twenty-something, no age
+    correction. It replaces the ISO-226-shaped table this file used to carry, and it is a
+    different argument: from about 6 to 13 kHz it sits up to 13 dB lower, which is the band
+    the table spent years closing on HF detail. Above ATH_FIT_HI the tail is held rather than
+    extrapolated, so the curve is flat above 16 kHz exactly as the table was. The number to
+    argue with is still spl_ref - a full-scale sample is assumed to play back at that many dB
+    SPL, so the floor is a claim about loudness, not about the band."""
+    khz = np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), 20.0) / 1000.0
+    if ATH_FIT_HI is not None:
+        khz = np.minimum(khz, ATH_FIT_HI / 1000.0)
+    return (3.64 * khz ** -0.8 - 6.5 * np.exp(-0.6 * (khz - 3.3) ** 2)
+            + 1e-3 * khz ** 4 - spl_ref)
 
 
 # Band edges for masking, at one ERB per band. The coding grid spends three; the mask model

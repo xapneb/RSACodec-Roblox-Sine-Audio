@@ -517,6 +517,16 @@ trick that costs side info is charged **inside** the budget or the comparison do
   ragged bands is the open item that would let this one take the default slot. Nothing here has
   been listened to, and it asks to be listened to before anyone ships a Roblox stream on it.
 
+   One thing worth knowing before anyone reaches for the geometry's own dial. The bands stop growing
+   at `ERB_MAXW = 64` bins, which is `BAND_MAX = st._PVQ_N`, so the layout is ERB-shaped to about
+   3.3 kHz and a uniform 64-bin grid above that - 750 Hz bands at 15 kHz, where one ERB is closer to
+   1.9 kHz, so one band spans 0.45 of it. Probing the cap anyway, at 128 and 192 bins, moved nothing
+   that holds: `cat15` 24k gained 0.1 dB, `cat15` 32k lost 1.0 dB, `soup15` moved about a dB in each
+   direction at the same rate, non-monotonic in the cap. The truncation is not where the geometry earns
+   its keep, and raising it costs more than it looks: ERB geometry is derived from `sr` and `n2` alone
+   today, which is what makes it one bit, and a different cap is not derivable - a file written under
+   128 would decode against 64 without the header saying so.
+
 - **ERB now combines with `--pvq`, and the pyramid is where the ragged grid pays most.** A pyramid
   is bought in codebooks sized by the bins a pulse can sit in, so the flat grid's fixed width was
   the shape field's ceiling: a 6-bin band ranked in a 32-bin codebook pays index bits for 26 bins
@@ -619,6 +629,49 @@ trick that costs side info is charged **inside** the budget or the comparison do
   `test_roundtrip`'s `-pvq-mask-loose` arm re-encodes under both and the same decoder that knows
   neither reads the stream, ES equal to 0.01 dB. `test_stream` stays green, and with the dials
   unset the tree is byte-identical to `0b83593` across 12 configs including the mask arms.
+
+- **The ATH floor under `--erb-mask` is the young-adult fit now, and the word for the result is
+  neutral.** `ath_dbfs` carried a ported ISO-226-shaped table, the same table `_ref_codec.py` still
+  keeps. It is now the curve that table was approximating:
+  `ATH(f) = 3.64 x^-0.8 - 6.5 exp(-0.6 (x - 3.3)^2) + 1e-3 x^4` dB SPL, x in kHz, measured on
+  listeners in their twenties with no age correction of any kind. It only ever acts as the floor
+  under the band mask, and `spl_ref` is still the number to argue with there.
+
+  Where it disagrees with the table is not a subtlety: it runs up to **13 dB below** the table across
+  6-13 kHz. Per bin, counted on real frames, the floor is the binding term in `max(floor, mask)` on
+  79.5% of `cat15`'s coefficients and on 92.9% of frames in 6-13 kHz, so the threshold there moves
+  by **−10.9 dB** (−4.1 dB at 13-16 kHz, +5.9 dB past 16 kHz, about nothing below 6 kHz). A large
+  change in the model's own arithmetic, and this is what it converts into, same planes per frame
+  against the table and rate as the output:
+
+  | budget | `cat15` table | `cat15` fit | `soup15` table | `soup15` fit |
+  |--:|--:|--:|--:|--:|
+  | 16 b/f | 5.61 k / 10.32 dB | 5.60 k / 10.31 dB | 5.11 k / 3.52 dB | 5.51 k / 3.52 dB |
+  | 64 b/f | 14.68 k / 22.55 dB | 14.62 k / 22.52 dB | 12.95 k / 6.42 dB | 13.18 k / 6.42 dB |
+  | 256 b/f | 57.90 k / 36.96 dB | 62.82 k / **37.35 dB** | 42.30 k / 11.76 dB | 43.11 k / 11.73 dB |
+
+  Same rate and same dB at low and mid budgets; the only place it does anything is high budget on
+  tonal material, where it takes 8.5% more rate for +0.39 dB against a local slope of about 0.35 dB
+  per kbit/s there, so it is roughly break-even on that one cell and a small loss on noise-like
+  material. Budget is the only honest axis for it: at 48k and 96k *targets* both trees write
+  byte-identical files (same hash, same 120409 B) because the rate search saturates, and comparing
+  arms past a wall is comparing the wall, not the codec.
+
+  Two things this change cannot claim, kept on the balance sheet rather than off the record. The
+  tail above the fit's valid range is held flat (`ATH_FIT_HI = 16000.0`), because unheld the last
+  term extrapolates to +9 dBFS at 18 kHz and +64 dBFS at 20 kHz and would shut every band past
+  ~17 kHz on a decision the fit never made - but held and extrapolated encode **byte-identically**
+  at 24k and at 64k, every arm, both fixtures, so the hold is bought on the fit's stated range and
+  not on a measurement. And the 6-13 kHz disagreement, which is the big one, lands on fixtures that
+  carry nothing there: the loudest bin any frame reaches above 16 kHz is −87.4 dBFS on `cat15` and
+  −67.9 dBFS on `soup15`. An eleven-decibel change to a threshold over content that is not present
+  is a null result by construction, so this is a better floor with no quality case attached, and the
+  test it deserves needs a fixture with HF in it.
+
+  Gates: `ath_dbfs` is read only by the erb branch of `threshold_dbfs`, so with `--erb-mask` off the
+  tree is byte-identical to `f2f071b` across the eight flag-off configs (`test_stream` green,
+  `test_roundtrip` clean with the substitute-fixture caveat that makes that run incomplete rather
+  than passing). The file format is untouched.
 
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
