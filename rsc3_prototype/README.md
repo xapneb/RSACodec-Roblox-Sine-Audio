@@ -635,7 +635,10 @@ trick that costs side info is charged **inside** the budget or the comparison do
   keeps. It is now the curve that table was approximating:
   `ATH(f) = 3.64 x^-0.8 - 6.5 exp(-0.6 (x - 3.3)^2) + 1e-3 x^4` dB SPL, x in kHz, measured on
   listeners in their twenties with no age correction of any kind. It only ever acts as the floor
-  under the band mask, and `spl_ref` is still the number to argue with there.
+  under the band mask, and `spl_ref` is still the number to argue with there — a full-scale sample
+  is taken to play back at that many dB SPL, so the floor is a claim about loudness and not about
+  the band. Past the cap in the next entry the curve *is* the cap, which makes `spl_ref` the only
+  number left in the top octaves; the two facts belong together.
 
   Where it disagrees with the table is not a subtlety: it runs up to **13 dB below** the table across
   6-13 kHz. Per bin, counted on real frames, the floor is the binding term in `max(floor, mask)` on
@@ -658,25 +661,92 @@ trick that costs side info is charged **inside** the budget or the comparison do
   arms past a wall is comparing the wall, not the codec.
 
   Two things this change cannot claim, kept on the balance sheet rather than off the record. The
-  tail above the fit's valid range is held flat (`ATH_FIT_HI = 16000.0`), because unheld the last
-  term extrapolates to +9 dBFS at 18 kHz and +64 dBFS at 20 kHz and would shut every band past
-  ~17 kHz on a decision the fit never made - but held and extrapolated encode **byte-identically**
-  at 24k and at 64k, every arm, both fixtures, so the hold is bought on the fit's stated range and
-  not on a measurement. And the 6-13 kHz disagreement, which is the big one, lands on fixtures that
-  carry nothing there: the loudest bin any frame reaches above 16 kHz is −87.4 dBFS on `cat15` and
-  −67.9 dBFS on `soup15`. An eleven-decibel change to a threshold over content that is not present
-  is a null result by construction, so this is a better floor with no quality case attached, and the
-  test it deserves needs a fixture with HF in it.
+  tail above the fit's stated range was held flat (`ATH_FIT_HI = 16000.0`) because unheld the last
+  term extrapolates to +9 dBFS at 18 kHz and +64 dBFS at 20 kHz - but held and extrapolated encode
+  **byte-identically** on both fixtures at every budget tried, so the hold was bought on the fit's
+  stated range and not on a measurement, and the next entry replaces it for that reason. And the 6-13 kHz disagreement, which
+  is the big one, lands on fixtures that carry nothing there; see the cap entry for what that says
+  about every HF number in this file, including the −10.9 dB above.
 
-  Gates: `ath_dbfs` is read only by the erb branch of `threshold_dbfs`, so with `--erb-mask` off the
-  tree is byte-identical to `f2f071b` across the eight flag-off configs (`test_stream` green,
-  `test_roundtrip` clean with the substitute-fixture caveat that makes that run incomplete rather
-  than passing). The file format is untouched.
+- **The fit's HF tail is now capped at its output rather than at a frequency, and the word for that
+  result is still neutral — with the reason known this time.** Holding the *frequency argument*
+  flat above 16 kHz fixed the shape of the runaway and none of its consequence. The held value is
+  `fit(16 kHz) = 65.9 dB SPL`, and 65.5 dB of that is the `1e-3 x^4` term — which overtakes
+  `3.64 x^-0.8` at 5.52 kHz and is the thing that runs away. So past 16 kHz the tail stayed flat, at
+  a level **26 dB above the measured threshold of hearing** there, and across 8-18 kHz the held curve
+  sits above hearing at 7 of the 11 standardised points (11.2 through 17 kHz; the capped curve at
+  none of them). A floor that sits above audibility is not a floor; it is
+  a mask, and the mask's job in that stretch is being done by a term that measured nothing. It also
+  put the authority with the wrong number: past a cap, the curve is the cap, so `spl_ref` moves the
+  HF floor one for one — 84, 96, 100 and 108 dB SPL put it at −72.0, −84.0, −88.0 and −96.0 dBFS.
+
+  So cap the value, not the axis: `ATH_FIT_CEIL = 12.0` dB SPL, applied above `ATH_FIT_KNEE = 3.3` kHz.
+  12 is, on the table cited below, the highest flat level that never sits above hearing between 8 and
+  18 kHz, whose minimum is 12.3 dB SPL at 12.5 kHz; `None` extrapolates, which is a way to watch an
+  experiment go wrong. The knee is not decoration — the fit bottoms out at the centre of its own
+  −6.5 dB bump, so above it the curve only rises, and clamping below it would flatten the LF wall,
+  where a 125 Hz band genuinely does need 72 dB SPL to be heard at all. The standard's numbers came
+  from a published calibration paper's reproduction of ISO 389-7 rather than from the ISO document,
+  from the binaural-free-field column, and not from its lowest column (12.5 kHz is 10.8 and 4.3 in
+  the incidence columns beside it) — so "never above hearing" is the least severe reading available,
+  not a quotation, and 12 dB SPL is a claim, labelled inferred.
+
+  What it converts into is worth more than the change. The threshold is a *legality* test,
+  `legal = (thr < level) & (A > thr)`, and the waterfill spends by *rank*: lowering a floor converts
+  bands from illegal into legal and buys them nothing unless their price — their own band level, one
+  step up — also clears the frame's cutoff. On `cat15hf` (15 s of `cat.wav` from 210 s, 12-20 kHz at −51 to −57 dBFS median, 91-95% of frames clearing a −64 dBFS floor), 40.3% of the bins past 10 kHz
+  go newly legal, and at 16, 64 and 256 planes per frame the number of those actually bought is zero
+  (0.00%, 0.00%, 0.00%; measured with `_price_probe.py` inside the encoder's own arithmetic). Six
+  ceilings, including one that puts the 20-24 kHz threshold at +138 dBFS, write the same file
+  wherever this codec ships.
+
+  | fixture | 64 b/f | 256 b/f | 1024 b/f and past |
+  |--:|--:|--:|--:|
+  | `cat15hf` | identical | same size, 58145 of 78151 B differ | 172.69 → 200.62 kbit/s, 21.36 → **23.27 dB** |
+  | `cat15` | identical | identical | 64.22 → 64.29 kbit/s, 37.37 → 37.37 dB |
+  | `soup15` | identical | identical | 128.04 → 134.03 kbit/s, 19.62 → 19.53 dB |
+
+  Two numbers in there read like errors and are not. A serialized payload repacks, so one changed
+  plane makes most bytes differ at an unchanged size: byte counts measure nothing here, and size and
+  dB do. And past about 1024 b/f the rate stops depending on the budget at all — 172.69 kbit/s at
+  1024, 2048, 4096 and 8192 alike — because every legal bit is then bought, and in that regime the
+  threshold *is* the file. That is the only place the cap earns anything: +16.2% rate for +1.91 dB on
+  real bright material. It is also why 12 dB SPL and not 32: `cap32` costs +14.9% for the same dB, so
+  the last 20 dB of safety is worth 1.1% and 0.01 dB, and it is the part that is still above hearing
+  at five of those eleven points. On `soup15` the openness is a small loss (4.7% rate, 0.09 dB down)
+  and on `cat15` it is nothing, which is the shape of the change in one line: free where the floor had
+  authority, marginally bad where it had none, better only where a listener would notice.
+
+  Why this kept coming out neutral, which is the finding worth keeping: **the fixtures.**
+  `_cat15.wav` is `cat.wav`'s first 15 seconds, and that window is dead above about 12 kHz — loudest
+  bin in 16-18 kHz: −97 dBFS. An eleven-decibel threshold move over absent content is a null by
+  construction, and so is every other HF move measured this way in this file. The other 225 s of the
+  same source are not dead: 16-18 kHz peaks at −47 dBFS and sits near −62 dBFS per second. `cat15hf`
+  is that, cut to 15 s (starts at 210 s, gitignored, `_make_bright.py` rebuilds it), and from here on
+  it is the fixture an HF claim has to be run against.
+
+  Gates: `ath_dbfs` is still read only by the erb branch of `threshold_dbfs`, and the two trees that
+  differ by exactly this constant are byte-identical across all 15 flag-off cells (three fixtures,
+  five budgets, `--erb-mask` off; also identical at 4096 b/f, where the mask arm does differ).
+  `test_stream` green, `test_roundtrip` clean but INCOMPLETE on the substitute fixture, which is the
+  accepted form and not a pass. `perf_check.py` still cannot run — this checkout lacks
+  `bench20.wav` — so the two-tree byte diff is standing in for it, and nothing about the file format
+  changed.
 
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
   reader and a new flag yet. If real entropy over the shape distribution is ever bought, that
   is the number to beat.
+- **The masking threshold gates what may be bought; the waterfill decides what is bought, and they
+  are not the same question.** In `_price_chunk` the threshold appears only as
+  `legal = (thr < level) & (A > thr)`, and `bits_from_prices` then takes the `budget` highest prices
+  of the frame. So moving a threshold never opens a band and never closes one at its own rate: it
+  changes legality, and legality only spends when the newly legal price also clears the cutoff.
+  Measured: a 29 dB floor drop past 10 kHz made 40.3% of those bins legal and bought 0.00% of them
+  at 16/64/256 b/f. Two consequences every future threshold change has to respect. Past ~1024 b/f
+  every legal bit is bought, so rate stops depending on the budget and the threshold becomes the
+  file. And any budget curve that comes back flat is not telling you the model is insensitive -
+  check the cutoff first, because this is what an insensitive-looking codec actually looks like.
 
 
 ## Speed

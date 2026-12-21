@@ -401,14 +401,37 @@ def band_widths(n_coefs, sr, erb=False, width=None):
 # The ATH has exactly one job, and it is not weighting: it is the floor under the ERB-domain
 # mask, and nothing else reads it. It slid every threshold once and was removed for that, and
 # _ref's comment records the wreck, so it comes back only as a floor. What it says is no longer
-# the measured table _ref_codec.py still carries - see ath_dbfs for the fit, and for why the
-# tail past its measured range is held rather than trusted.
-# The fit is only a fit over the range it was measured on. Its last term is a rising tail and
-# outside that range it runs away, and at spl_ref=96 it crosses 0 dBFS near 17.6 kHz, which would
-# shut every band above that on a decision the measurement never made. Holding the frequency
-# argument flat above the edge says nothing about the tail rather than trusting it; None
-# extrapolates.
-ATH_FIT_HI = 16000.0
+# the measured table _ref_codec.py still carries - see ath_dbfs for the fit, and for the cap it
+# carries now that the tail past the fit's range is not allowed to do the talking.
+#
+# The fit stops being measurement where the measurement stops, and it does not hide that: its
+# last term is a rising tail, so above about 11 kHz the curve is a polynomial with a citation
+# attached. What hearing is standardized at is a table, not this curve - ISO 389-7's reference
+# thresholds, the reference zero ISO 226's zero-phon contour is built from: 13.9 dB SPL at
+# 10 kHz, 13.0 at 11.2, 12.3 at 12.5, 18.4 at 14, 40.2 at 16, 73.2 at 18 kHz. Read out of a
+# published calibration paper's reproduction of that table rather than out of the ISO document,
+# and out of its binaural-free-field column: the same table's other incidence columns sit lower,
+# 10.8 and 4.3 at 12.5 kHz, so this is the least severe reading available and it is not a
+# quotation. Over that stretch the fit says 10.6 / 16.3 / 24.9 / 38.9 / 65.9 / 105.3, so it
+# crosses above audibility near 10.65 kHz and ends up 26 dB high by 16 kHz. At spl_ref=96 that is
+# a threshold of -77 to -30 dBFS: a band under it gets closed on the strength of a term that
+# measured nothing.
+#
+# Holding the frequency *argument* flat above 16 kHz, which is what this file used to do, freezes
+# the shape of the runaway rather than its consequence. The held value is fit(16 kHz) = 65.9 dB
+# SPL, and 65.5 dB of it is that one term, so the curve stayed flat above 16 kHz at a level 26 dB
+# above hearing: the cap held the extrapolation, not the extrapolation's effect. What has to
+# change is the curve's output, and the cap is a level.
+#
+# 12 dB SPL is not a taste: on the column above it is the highest flat level that sits at or below
+# audibility at every frequency from 8 kHz to 18 kHz, where the standard runs from 12.3 to 73.2 dB
+# SPL and its minimum over the stretch is that 12.3. Anything above it leaves the floor somewhere
+# the listener hears, which is what the held curve was doing, and anything below it spends bits the
+# model cannot claim. The knee is the other half of the same argument - the fit bottoms out at the
+# centre of its own -6.5 dB bump, so above it the curve only ever rises, and clamping below it
+# would flatten the LF wall, where a 125 Hz band genuinely does need 72 dB SPL to be heard at all.
+ATH_FIT_CEIL = 12.0
+ATH_FIT_KNEE = 3.3
 
 
 def ath_dbfs(n_coefs, sr, spl_ref=96.0):
@@ -418,16 +441,25 @@ def ath_dbfs(n_coefs, sr, spl_ref=96.0):
     SPL with x in kHz - the curve as measured on listeners aged twenty-something, no age
     correction. It replaces the ISO-226-shaped table this file used to carry, and it is a
     different argument: from about 6 to 13 kHz it sits up to 13 dB lower, which is the band
-    the table spent years closing on HF detail. Above ATH_FIT_HI the tail is held rather than
-    extrapolated, so the curve is flat above 16 kHz exactly as the table was. The number to
-    argue with is still spl_ref - a full-scale sample is assumed to play back at that many dB
-    SPL, so the floor is a claim about loudness, not about the band."""
-    khz = np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), 20.0) / 1000.0
-    if ATH_FIT_HI is not None:
-        khz = np.minimum(khz, ATH_FIT_HI / 1000.0)
-    return (3.64 * khz ** -0.8 - 6.5 * np.exp(-0.6 * (khz - 3.3) ** 2)
-            + 1e-3 * khz ** 4 - spl_ref)
+    the table spent years closing on HF detail.
 
+    Past about 11 kHz it is not a fit any more, so `ATH_FIT_CEIL` caps what it may ask for: the
+    curve is the ear's shape to 10.5 kHz and a flat line from there, which is the only claim the
+    evidence leaves available. None lets the tail run.
+
+    `spl_ref` is the number to argue with, and it is worth saying why it is the only one left: a
+    full-scale sample is assumed to play back at that many dB SPL, so every dBFS value here is
+    `curve - spl_ref`, and past the ceiling the curve is the cap, so `spl_ref` moves the HF floor
+    one for one - 84, 96, 100 and 108 dB SPL put it near -72.0, -84.0, -88.0 and -96.0 dBFS, and
+    the unclamped fit at 15.9 kHz would have put it near -31.7. That is more authority over the
+    high end than the 6-13 kHz half of this curve has ever been given.
+    """
+    khz = np.maximum(np.arange(n_coefs) * sr / (2 * n_coefs), 20.0) / 1000.0
+    curve = (3.64 * khz ** -0.8 - 6.5 * np.exp(-0.6 * (khz - 3.3) ** 2)
+             + 1e-3 * khz ** 4)
+    if ATH_FIT_CEIL is not None:
+        curve = np.where(khz > ATH_FIT_KNEE, np.minimum(curve, ATH_FIT_CEIL), curve)
+    return curve - spl_ref
 
 # Band edges for masking, at one ERB per band. The coding grid spends three; the mask model
 # wants the auditory filter's own width, and no coding constraint applies to it. Derived from
