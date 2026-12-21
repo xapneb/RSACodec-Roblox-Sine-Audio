@@ -669,7 +669,8 @@ trick that costs side info is charged **inside** the budget or the comparison do
   about every HF number in this file, including the −10.9 dB above.
 
 - **The fit's HF tail is now capped at its output rather than at a frequency, and the word for that
-  result is still neutral — with the reason known this time.** Holding the *frequency argument*
+  result is neutral at matched bitrate — which is the only version of "neutral" that means anything.**
+  Holding the *frequency argument*
   flat above 16 kHz fixed the shape of the runaway and none of its consequence. The held value is
   `fit(16 kHz) = 65.9 dB SPL`, and 65.5 dB of that is the `1e-3 x^4` term — which overtakes
   `3.64 x^-0.8` at 5.52 kHz and is the thing that runs away. So past 16 kHz the tail stayed flat, at
@@ -691,31 +692,42 @@ trick that costs side info is charged **inside** the budget or the comparison do
   the incidence columns beside it) — so "never above hearing" is the least severe reading available,
   not a quotation, and 12 dB SPL is a claim, labelled inferred.
 
-  What it converts into is worth more than the change. The threshold is a *legality* test,
+  What it converts into is smaller than the change itself, and finding out which number it was took
+  three probes. The threshold is a *legality* test,
   `legal = (thr < level) & (A > thr)`, and the waterfill spends by *rank*: lowering a floor converts
   bands from illegal into legal and buys them nothing unless their price — their own band level, one
   step up — also clears the frame's cutoff. On `cat15hf` (15 s of `cat.wav` from 210 s, 12-20 kHz at −51 to −57 dBFS median, 91-95% of frames clearing a −64 dBFS floor), 40.3% of the bins past 10 kHz
-  go newly legal, and at 16, 64 and 256 planes per frame the number of those actually bought is zero
+  go newly legal, and at 16, 64 and 256 b/f the number of those actually bought is zero
   (0.00%, 0.00%, 0.00%; measured with `_price_probe.py` inside the encoder's own arithmetic). Six
   ceilings, including one that puts the 20-24 kHz threshold at +138 dBFS, write the same file
   wherever this codec ships.
 
-  | fixture | 64 b/f | 256 b/f | 1024 b/f and past |
-  |--:|--:|--:|--:|
-  | `cat15hf` | identical | same size, 58145 of 78151 B differ | 172.69 → 200.62 kbit/s, 21.36 → **23.27 dB** |
-  | `cat15` | identical | identical | 64.22 → 64.29 kbit/s, 37.37 → 37.37 dB |
-  | `soup15` | identical | identical | 128.04 → 134.03 kbit/s, 19.62 → 19.53 dB |
+  | fixture | 64 b/f | 256 b/f | 1024 b/f and past | at held16's own bitrate |
+  |--:|--:|--:|--:|--:|
+  | `cat15hf` | identical | same size, 58145 of 78151 B differ | 172.69 → 200.62 kbit/s, 21.36 → 23.27 dB | 99.9% of the bits, **21.57 vs 21.36 dB** |
+  | `cat15` | identical | identical | 64.22 → 64.29 kbit/s, 37.37 → 37.37 dB | 100.0%, 37.37 vs 37.37 dB |
+  | `soup15` | identical | identical | 128.04 → 134.03 kbit/s, 19.62 → 19.53 dB | 99.9%, 19.51 vs 19.62 dB |
 
   Two numbers in there read like errors and are not. A serialized payload repacks, so one changed
   plane makes most bytes differ at an unchanged size: byte counts measure nothing here, and size and
   dB do. And past about 1024 b/f the rate stops depending on the budget at all — 172.69 kbit/s at
   1024, 2048, 4096 and 8192 alike — because every legal bit is then bought, and in that regime the
-  threshold *is* the file. That is the only place the cap earns anything: +16.2% rate for +1.91 dB on
-  real bright material. It is also why 12 dB SPL and not 32: `cap32` costs +14.9% for the same dB, so
-  the last 20 dB of safety is worth 1.1% and 0.01 dB, and it is the part that is still above hearing
-  at five of those eleven points. On `soup15` the openness is a small loss (4.7% rate, 0.09 dB down)
-  and on `cat15` it is nothing, which is the shape of the change in one line: free where the floor had
-  authority, marginally bad where it had none, better only where a listener would notice.
+  threshold *is* the file.
+
+  The last column is the one that decides it, and the one before it decides nothing. **+1.91 dB is what
+  16% more bits buys; it is not what the ceiling is worth.** A bigger file measures better, and the
+  first pass of this measured that way. Hand the cap arm the held arm's bitrate instead —
+  `_rate_matched.py` bisects the plane count until the byte length matches — and the whole change is
+  worth **a fifth of a dB** on material that has HF in it, nothing on `cat15`, and minus a tenth of a
+  dB on `soup15`. So the sentence this replaces is the wrong sentence: the cap is not a quality win.
+  It is a demand the model was making that the model cannot honour, it is free at every bitrate this
+  codec ships at, and at matched bitrate it is ±0.2 dB with the sign tracking content rather than the
+  physics. Nobody has listened to it, which is the distance between that paragraph and a decision.
+
+  What is left as the argument for 12 dB SPL rather than 32 is the ladder, and it is still an honest
+  one: between them the files differ by 1.1% of rate and 0.01 dB, so the choice is free and has to be
+  made on the standard rather than on the ruler — 12 sits at or below hearing at all eleven points and
+  32 is still above it at five.
 
   Why this kept coming out neutral, which is the finding worth keeping: **the fixtures.**
   `_cat15.wav` is `cat.wav`'s first 15 seconds, and that window is dead above about 12 kHz — loudest
@@ -725,13 +737,16 @@ trick that costs side info is charged **inside** the budget or the comparison do
   is that, cut to 15 s (starts at 210 s, gitignored, `_make_bright.py` rebuilds it), and from here on
   it is the fixture an HF claim has to be run against.
 
-  Gates: `ath_dbfs` is still read only by the erb branch of `threshold_dbfs`, and the two trees that
-  differ by exactly this constant are byte-identical across all 15 flag-off cells (three fixtures,
-  five budgets, `--erb-mask` off; also identical at 4096 b/f, where the mask arm does differ).
-  `test_stream` green, `test_roundtrip` clean but INCOMPLETE on the substitute fixture, which is the
-  accepted form and not a pass. `perf_check.py` still cannot run — this checkout lacks
-  `bench20.wav` — so the two-tree byte diff is standing in for it, and nothing about the file format
-  changed.
+  Gates: `ath_dbfs` is still read only by the erb branch of `threshold_dbfs`, so with the mask off
+  nothing here can reach a file. That was asserted and now it is a script: `_flagoff_gate.py` walks
+  three fixtures against the previous tree over five budgets and exits nonzero if any cell differs,
+  and the last run came back 0 of 15. Every number in the table above comes from
+  `_ceiling_measure.py`, and the equal-bitrate column from `_rate_matched.py`; both build the
+  comparison out of two worktrees, because `--budget` makes the encoder deterministic and a
+  monkeypatch in the parent would not cross the process boundary. `test_stream` green,
+  `test_roundtrip` clean but INCOMPLETE on the substitute fixture, which is the accepted form and not
+  a pass. `perf_check.py` still cannot run — this checkout lacks `bench20.wav` — so the two-tree byte
+  diff is standing in for it, and nothing about the file format changed.
 
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
@@ -747,6 +762,10 @@ trick that costs side info is charged **inside** the budget or the comparison do
   every legal bit is bought, so rate stops depending on the budget and the threshold becomes the
   file. And any budget curve that comes back flat is not telling you the model is insensitive -
   check the cutoff first, because this is what an insensitive-looking codec actually looks like.
+  A third, paid for the hard way: past that same point a threshold change moves the *rate*, so
+  equal `--budget` is not an equal-cost comparison and a dB gain read there is half bits. Quote
+  the dB at matched byte length - `_rate_matched.py` bisects the plane count to do it - and
+  expect a tenth of a dB where the same change read two on a curve.
 
 
 ## Speed
