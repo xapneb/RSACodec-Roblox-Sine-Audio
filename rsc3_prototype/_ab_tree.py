@@ -22,11 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 import rsc3_codec as r3
 from rate_curve import audible_db, read_wav
+from _trees import prev_tree
 
 N2 = 4096
 CUR = os.path.dirname(os.path.abspath(__file__))
-PREV = os.environ.get("RSC_PREV", os.path.join(os.environ.get("TEMP", ""), "opencode", "ath-gone",
-                                               "rsc3_prototype"))
 FIX = ("_cat15hf.wav", "_soup15.wav", "_cat15.wav")
 BUDGETS = (16, 64, 256, 1024)
 FLAGS = ["--no-ms", "--erb-bands", "--erb-mask"]
@@ -57,24 +56,22 @@ def run(tree, wav, budget, tag):
 
 
 def main():
-    if not os.path.isdir(PREV):
-        sys.exit(f"no before-tree at {PREV}: git worktree add it at the commit you are comparing to")
-    print(f"before-tree {PREV}")
+    prev = prev_tree(os.environ.get("RSC_PREV"))
     print(f"after-tree  {CUR}")
     for wav in FIX:
         if not os.path.exists(wav):
             print(f"== {wav}: missing, skipped")
             continue
-        print(f"== {wav}   before (HEAD) vs after (working tree)")
+        print(f"== {wav}   before vs after (working tree)")
         for b in BUDGETS:
             r_a, d_a, b_a = run(CUR, wav, b, "_a")
-            r_b, d_b, b_b = run(PREV, wav, b, "_b")
+            r_b, d_b, b_b = run(prev, wav, b, "_b")
             verdict = ("identical" if b_a == b_b else
                        (f"{sum(x != y for x, y in zip(b_a, b_b))} B differ, same size"
                         if len(b_a) == len(b_b) else f"{len(b_b)} -> {len(b_a)} B"))
             print(f"   budget {b:>5}: before {r_b:8.2f}k {d_b:6.2f} dB   after {r_a:8.2f}k "
                   f"{d_a:6.2f} dB   {verdict}", flush=True)
-        base_rate, base_db, _ = run(PREV, wav, 1024, "_h")
+        base_rate, base_db, _ = run(prev, wav, 1024, "_h")
         lo, hi = 8, 1024
         if run(CUR, wav, lo, "_l")[0] <= base_rate:
             while hi - lo > 1:

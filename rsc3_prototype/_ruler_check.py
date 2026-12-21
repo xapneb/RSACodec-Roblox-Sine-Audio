@@ -17,10 +17,10 @@ import os
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _trees import prev_tree
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-CUR = os.environ.get("RSC_CUR", HERE)
-PREV = os.environ.get("RSC_PREV", os.path.join(os.environ.get("TEMP", ""), "opencode", "ath-gone",
-                                               "rsc3_prototype"))
 N2 = 4096
 
 # Run in the tree's own directory against that tree's own module, so nothing is patched and the
@@ -49,23 +49,21 @@ def run(tree, wav):
 
 def main():
     import numpy as np
-    if not os.path.isdir(PREV):
-        sys.exit(f"no before-tree at {PREV}: git worktree add it, this script compares trees and "
-                 f"does not invent one")
+    cur = prev_tree(os.environ.get("RSC_PREV"))
     wav = sys.argv[1] if len(sys.argv) > 1 else "_cat15hf.wav"
     if not os.path.isabs(wav):
         # Both trees must read the same file, and one of them is not this directory, so a path that
         # only makes sense from here has to be made absolute before it is handed to a subprocess.
-        wav = os.path.join(CUR, wav)
+        wav = os.path.join(HERE, wav)
     if not os.path.exists(wav):
         sys.exit(f"no fixture {wav}")
-    print(f"before-tree {PREV}\nafter-tree  {CUR}\nfixture     {wav}\n")
-    x, sr = run(CUR, wav), run(PREV, wav)
-    if len(x) != len(sr):
+    print(f"after-tree  {HERE}\nbefore-tree {cur}\nfixture     {wav}\n")
+    now, was = run(HERE, wav), run(cur, wav)
+    if len(now) != len(was):
         sys.exit("the two trees returned different sizes: the model did not just change, it broke")
-    N = len(x) // 3
-    cur = [np.frombuffer(x[i * N:(i + 1) * N], np.float64) for i in range(3)]
-    pre = [np.frombuffer(sr[i * N:(i + 1) * N], np.float64) for i in range(3)]
+    N = len(now) // 3
+    cur = [np.frombuffer(now[i * N:(i + 1) * N], np.float64) for i in range(3)]
+    pre = [np.frombuffer(was[i * N:(i + 1) * N], np.float64) for i in range(3)]
     names = ("bin path (the ruler)", "blind arm", "erb arm")
     ok = True
     for n, a, b in zip(names, cur, pre):

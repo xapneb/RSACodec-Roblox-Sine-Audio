@@ -17,10 +17,9 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _trees import prev_tree
 
 CUR = os.path.dirname(os.path.abspath(__file__))
-PREV = os.environ.get("RSC_PREV", os.path.join(os.environ.get("TEMP", ""), "opencode", "ath-gone",
-                                               "rsc3_prototype"))
 FIX = ("_cat15hf.wav", "_cat15.wav", "_soup15.wav")
 BUDGETS = (16, 64, 256, 1024, 4096)
 
@@ -41,14 +40,12 @@ def blob_of(tree, wav, budget, tag):
 
 
 def main():
-    if not os.path.isdir(PREV):
-        sys.exit(f"no before-tree at {PREV}: git worktree add it, this gate compares trees and "
-                 f"does not invent one")
+    prev = prev_tree(os.environ.get("RSC_PREV"))
     bad = []
     for wav in FIX:
         for b in BUDGETS:
             now = blob_of(CUR, wav, b, "_a")
-            was = blob_of(PREV, wav, b, "_b")
+            was = blob_of(prev, wav, b, "_b")
             if now != was:
                 bad.append((wav, b, len(was), len(now)))
             print(f"  {wav:<13} budget {b:>5}   {'identical' if now == was else 'DIFFERS'}",
