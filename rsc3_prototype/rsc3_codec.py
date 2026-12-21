@@ -461,6 +461,7 @@ def ath_dbfs(n_coefs, sr, spl_ref=96.0):
         curve = np.where(khz > ATH_FIT_KNEE, np.minimum(curve, ATH_FIT_CEIL), curve)
     return curve - spl_ref
 
+
 # Band edges for masking, at one ERB per band. The coding grid spends three; the mask model
 # wants the auditory filter's own width, and no coding constraint applies to it. Derived from
 # (n_coefs, sr) alone, cached because a full file asks for the same grid thousands of times.
