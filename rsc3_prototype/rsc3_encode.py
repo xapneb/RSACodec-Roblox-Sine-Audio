@@ -179,10 +179,9 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
 
 
 def _sample_starts(nfr, win=48, nwin=5):
-    """A few runs spread through the file. Sixteen frames at the tail of beep.wav
-    is quiet enough to understate the rate by a fifth, so the runs are longer.
-    The Rice fields need the frames in order, so each run is contiguous and the
-    runs are costed on their own."""
+    """A few runs spread through the file, for the payload probe that only has to agree with the
+    model and not to size the file. The Rice fields need the frames in order, so each run is
+    contiguous and costed on its own."""
     if nfr <= win or nwin <= 1:
         return [0], nfr
     nwin = min(nwin, nfr // win)
@@ -192,15 +191,36 @@ def _sample_starts(nfr, win=48, nwin=5):
     return [int(round(i * span / (nwin - 1))) for i in range(nwin)], win
 
 
-def _sample_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
-                progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False):
-    starts, win = _sample_starts(A.shape[0])
+# What the rate search prices a plane count against. The cost model is cheap - pricing every frame
+# of 240 s of audio costs half a second per channel - so guessing it from a handful of windows is
+# not affordable risk either: on that file five runs of 48 frames under-read the mean by 9.6%, and
+# --bitrate 32 landed 8.5% over target. Past the ceiling below, longer files are not walked, they
+# are sampled by evenly spread runs that together cover as much of them as this allows.
+RATE_PRICE_FRAMES = 24576
+RATE_PRICE_RUN = 1024
+
+
+def _price_runs(nfr):
+    """(start, length) runs that price a file. Under the ceiling every frame is read exactly once."""
+    if nfr <= RATE_PRICE_FRAMES:
+        return [(s, min(RATE_PRICE_RUN, nfr - s)) for s in range(0, nfr, RATE_PRICE_RUN)]
+    stride = max(RATE_PRICE_RUN, nfr // (RATE_PRICE_FRAMES // RATE_PRICE_RUN))
+    return [(s, RATE_PRICE_RUN) for s in range(0, nfr, stride)]
+
+
+def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
+               progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False):
+    """File bits per frame, priced on the file rather than on a sample of it.
+
+    `plane_budget_for` dials against this, so it is the number the whole encode is sized by: a bias
+    here is the rate error that gets printed as `set for N kbit/s`. The runs are contiguous because
+    the Rice fields have to be read in order, and each run is costed on its own.
+    """
     bits = 0
     frames = 0
-    for s in starts:
+    for s, w in _price_runs(A.shape[0]):
         if progress is not None:
             progress()
-        w = min(win, A.shape[0] - s)
         bits += _field_bits(A[s:s + w], sr, budget, A_db[s:s + w], thr[s:s + w],
                             fill, shape, mode, pvq=pvq,
                             ms=None if ms is None else ms[s:s + w], sblock=sblock,
@@ -216,10 +236,17 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
     A waterfill plane is one coefficient bit, or one step of band depth when
     pyramids are on. The file then adds the side fields, so the plane count is
     not the file rate. The count here is the largest one whose field sizes,
-    measured on a few runs of frames, stay within the target. The pyramid model
-    counts the shape from the depth. One sample of the real payload catches the
-    exponent field, which depends on the energy values themselves. Mask bits
-    are in both the model and that sample, on the channel that carries them.
+    priced on every frame the model can afford to read, stay within the target.
+    The pyramid model counts the shape from the depth. One sample of the real
+    payload catches the exponent field, which depends on the energy values
+    themselves. Mask bits are in both the model and that sample, on the channel
+    that carries them.
+
+    Pricing the file and not a handful of frames is the difference between
+    landing on a bitrate and claiming to: on 240 s of cat.wav the old five runs
+    of 48 frames under-read the mean by 9.6% and the file came out 8.5% over
+    target, and the model itself was innocent - it agrees with the writer to
+    within the flush padding on every frame.
     """
     if ms_all is None:
         ms_all = [None] * len(A_all)
@@ -231,9 +258,9 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
         budget = int(budget)
         hit = cache.get(budget)
         if hit is None:
-            vals = [_sample_bpf(A, Adb, thr, sr, budget, fill, shape, mode, pvq=pvq,
-                                ms=ms, progress=progress, sblock=sblock,
-                                pvq_compact=pvq_compact)
+            vals = [_price_bpf(A, Adb, thr, sr, budget, fill, shape, mode, pvq=pvq,
+                               ms=ms, progress=progress, sblock=sblock,
+                               pvq_compact=pvq_compact)
                     for A, (Adb, thr), ms in zip(A_all, prepared, ms_all)]
             hit = sum(vals) / len(vals)
             cache[budget] = hit
@@ -267,6 +294,7 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
         return chosen
     bits = 0
     frames = 0
+    model_bits = 0
     for A, (Adb, thr), ms in zip(A_all, prepared, ms_all):
         starts, win = _sample_starts(A.shape[0])
         for s in starts:
@@ -278,10 +306,17 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
                 sblock=sblock, pvq_compact=pvq_compact)
             bits += len(payload) * 8
             frames += w
-    model = bpf(chosen)
+            model_bits += _field_bits(A[s:s + w], sr, chosen, Adb[s:s + w], thr[s:s + w],
+                                      fill, shape, mode, pvq=pvq,
+                                      ms=None if ms is None else ms[s:s + w], sblock=sblock,
+                                      pvq_compact=pvq_compact)
+    model = model_bits / frames if frames else 0.0
     got = bits / frames if frames else 0.0
     if model <= 0.0 or got <= 0.0:
         return chosen
+    # Model against writer, on the same frames. Reading the payload off a few runs and dividing it by
+    # the model's whole-file mean does not measure what this correction is for - it measures where
+    # the samples happened to fall, and on long files that quietly puts the rate back over target.
     ratio = got / model
     if abs(ratio - 1.0) < 0.02:
         return chosen

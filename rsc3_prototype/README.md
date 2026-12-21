@@ -799,12 +799,45 @@ trick that costs side info is charged **inside** the budget or the comparison do
   file's bits live mostly in the shape field those planes select - so `budget 38 b/f` next to
   `pvq 1389 b/f` is not a contradiction, it is two different quantities printed side by side, and
   only the second one is money. Measured on `_cat15.wav` (all arms ERB+pyramid+mask, per channel):
-  30 planes → 16.55 kbit/s, 34 → 19.46, 36 → 21.01, 38 → 22.71, 40 → 24.21; the search for 32
-  not a number to quote. What is genuinely unresolved is how well the dial holds on long files, and
-  it is not great: the search fits on five runs of 48 frames, and `cat.wav` at 32 kbit/s comes out
-  +2.5% over target at 15 s, +3.0% at 60 s and **+8.5% at 240 s** (34.73 kbit/s per channel), with
-  the chosen plane count falling from 50 to 38 as the file gets longer. Same file, same command,
-  three different amounts of money. Nothing to do with the mask, and worth its own fix.
+  30 planes → 16.55 kbit/s, 34 → 19.46, 36 → 21.01, 38 → 22.71, 40 → 24.21. The field columns do
+  add up to the file to the bit (1474 b/f of model against 1475 written on a 20 s stereo clip), so
+  the model is not lying about the grammar; it is only a dial, and the cap in
+  `plane_budget_for` is `bins * MAX_BITS` = 2048 x 16, which is why a 128 kbit/s run can print
+  `budget 32768 b/f`: a target above what planes can buy returns the cap and is corrected afterwards
+  against the real payload.
+
+- **The dial was reading the wrong part of the file, and the rate is honest now.** The search fits a
+  plane count against a model priced on five runs of 48 frames. The model itself agrees with the
+  writer on every frame - the drift check is flush padding only, 4 bits across 240 s - so the error
+  was not in the model, it was in the sample: on 240 s of `cat.wav` those 240 frames of 5629
+  under-read the mean by **9.6%** (1340 against 1482 b/f/ch), and that is exactly how far
+  `--bitrate 32` landed over target. The per-frame distribution is not the culprit either: at 38
+  planes the file's own chunks run 908 to 1609 b/f, so the runs were simply sitting in quieter
+  neighborhoods. The fix is to price what you are sizing, since pricing is cheap: pricing every frame
+  of that file costs 0.5 s per channel, and so `_price_bpf` walks the whole file under a ceiling of
+  24576 frames (17 minutes of this geometry) and spreads evenly spaced 1024-frame runs past it. The
+  second half of the bug was in the correction that re-solves the target by the ratio of measured
+  payload to model: that ratio is now taken on the *same frames* in both halves, because payload off
+  a few samples against a model over the whole file measures where the samples happened to fall, not
+  what the model thinks, and it put the overshoot right back.
+
+  Landing at a 32 kbit/s target, before and after, on cuts of the same file:
+
+  | `cat.wav` cut | before | after | planes before | planes after |
+  |---|---|---|---|---|
+  | 15 s | +2.5% | **−0.3%** | 50 | 49 |
+  | 60 s | +3.0% | **−0.2%** | 40 | 39 |
+  | 240 s | **+8.5%** | **−1.8%** | 38 | 35 |
+
+  It lands under target now by construction: the answer is the largest plane count that stays under
+  the target, so one plane of granularity is the residual, and it is bigger at the same target for a
+  cheaper file. This is not a neutral change and should not be sold as one: anything quoted at
+  `--bitrate N` on long material was carrying the extra bits. The 240 s ES above falls from 12.61 to
+  12.02 dB with them, which is the honest form of the same number. The tables in this file were built
+  by pricing a plane count directly, so they stand; `_flagoff_gate.py` prices with `--budget` and is
+  untouched by all of this. What is left to like is a smarter curve fit, so that one plane of
+  granularity is not what a rate target is decided by.
+
 
 - **Silence is now an assertion, and it needed one.** `test_roundtrip.py` got a `-lead` case: the
   fixture with 1.5 s of digital silence in front of it, encoded on the erb/pyramid arm and checked
