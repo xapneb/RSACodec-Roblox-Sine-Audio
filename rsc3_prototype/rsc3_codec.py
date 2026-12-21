@@ -404,9 +404,10 @@ def band_widths(n_coefs, sr, erb=False, width=None):
 # the measured table _ref_codec.py still carries - see ath_dbfs for the fit, and for why the
 # tail past its measured range is held rather than trusted.
 # The fit is only a fit over the range it was measured on. Its last term is a rising tail and
-# outside that range it runs away (160 dB SPL at 20 kHz), which would close every band above
-# Nyquist/1.4 as a decision the measurement never made. Holding the frequency argument flat
-# above the edge says nothing about the tail rather than trusting it; None extrapolates.
+# outside that range it runs away, and at spl_ref=96 it crosses 0 dBFS near 17.6 kHz, which would
+# shut every band above that on a decision the measurement never made. Holding the frequency
+# argument flat above the edge says nothing about the tail rather than trusting it; None
+# extrapolates.
 ATH_FIT_HI = 16000.0
 
 
