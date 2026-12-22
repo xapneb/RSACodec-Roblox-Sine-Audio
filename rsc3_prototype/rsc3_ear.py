@@ -54,6 +54,12 @@ CAP_DB = 40.0
 ACTIVE_DB = 60.0
 # Ratio floor under the file peak. A live cam against silence reads as the cap.
 FLOOR_DB = 80.0
+# Guard for the depth column's logarithm, in the analyzer's own power domain. It is NOT dBFS:
+# the rfft here is unnormalised, so a full-scale sine already reads about +60 dB in these units.
+# Depth itself is scale-free, being a ratio of two powers, so the number is meaningful as a
+# delta and an ordering; only the absolute figure carries no physical claim. Below this, a cam
+# is zero for the analyzer's purposes, so log() cannot take a step toward -inf.
+DEPTH_FLOOR_DB = -160.0
 # Bin spacing near 20 Hz, so a low cam (about 25 Hz) is not merged into its neighbour.
 BIN_HZ = 20.0
 # Uncorrelated error of about 3x the signal. Past this the least-squares gain is
@@ -64,6 +70,9 @@ LEGEND = (
     "ear, miss, over, worst, p95: dB past 1, lower is better. "
     "ear is the mean over live cams, worst is the worst cam's time average, "
     "p95 is the bad moment. "
+    "depth is the same hole measured without the 40 dB cap, so a -90 dB cliff and a -30 dB "
+    "attenuation stop printing the same number; maxdepth is the worst live cam's time average "
+    "of that. Both stay out of ear, which is bounded so one empty cam cannot outvote the rest. "
     "exposed is the share of live cams at least 3 dB open. "
     "flat is |delta spectral flatness| where both sides have power "
     "(0 matches, 1 is a tone against noise). "
@@ -147,6 +156,7 @@ def _stft_power(x, nfft, hop, window, idx, nband):
     if nfr < 1:
         raise ValueError("signal is shorter than one analysis window after the edge trim")
     exc = np.empty((nfr, nband), np.float64)
+    own = np.empty((nfr, nband), np.float64)
     flat = np.empty((nfr, nband), np.float64)
     counts = np.bincount(idx, minlength=nband).astype(np.float64)
     step = 128
@@ -158,14 +168,35 @@ def _stft_power(x, nfft, hop, window, idx, nband):
         power = (spec.real ** 2 + spec.imag ** 2)[:, 1:]
         if power.shape[1] != idx.shape[0]:
             raise RuntimeError("bin map does not match the fft")
-        exc[s:e] = _skirts(_integrate(power, idx, nband), UP_DB, DOWN_DB)
+        # `own` is this band's power alone. The excitation that `miss` and `over` score is
+        # `own` plus the skirts, and that is where the depth of a hole hides: no cam's
+        # excitation can fall below what its neighbours leak into it, so deleting a band and
+        # attenuating it 90 dB print the same excitation. Depth is measured on `own`.
+        own[s:e] = _integrate(power, idx, nband)
+        exc[s:e] = _skirts(own[s:e], UP_DB, DOWN_DB)
         flat[s:e] = _sfm(power, idx, nband, counts)
-    return exc, flat, counts
+    return exc, flat, counts, own
 
 
 def _excess(num, den):
     db = 10.0 * np.log10(num / den)
     return np.maximum(np.minimum(db, CAP_DB) - JND_DB, 0.0)
+
+
+def _depth(own_ref, own_test):
+    """The hole's real depth, on the band's own power: no skirt, no knee, no ceiling.
+
+    `ear` is bounded on purpose, because an uncapped mean lets one empty cam outvote the rest
+    of the ear. Bounding it is not why a −90 dB hole and a deleted band print the same number,
+    though: the excitation `miss` scores is the band's own power plus the neighbouring cams'
+    skirts, and a cam's skirt floor is well above any attenuation, so a hole cannot read deeper
+    than the leakage that fills it. Measured on the band's own power it can. Reported beside the
+    bounded number rather than replacing it, so every EAR figure already in the README still
+    means what it said.
+    """
+    abs_lin = 10.0 ** (DEPTH_FLOOR_DB / 10.0)
+    ref = np.maximum(own_ref, abs_lin)
+    return np.maximum(10.0 * np.log10(ref / np.maximum(own_test, abs_lin)) - JND_DB, 0.0)
 
 
 def _gain(x, y):
@@ -195,6 +226,7 @@ def _empty():
     return {
         "ear": 0.0, "miss": 0.0, "over": 0.0, "worst": 0.0, "p95": 0.0,
         "exposed": 0.0, "flat": 0.0, "gain": 1.0, "gain_db": 0.0,
+        "depth": 0.0, "maxdepth": 0.0,
         "polarity": 1, "gain_rejected": False, "fitted": True, "corr": 1.0, "es": 120.0,
         "seconds": 0.0, "cams": 0, "frames": 0, "silent": True,
     }
@@ -222,8 +254,8 @@ def score_mono(x, y, sr, fit=True):
     hop = nfft // 4
     window = _hann(nfft)
     idx, nband = _bin_bands(sr, nfft)
-    er, fr, counts = _stft_power(x, nfft, hop, window, idx, nband)
-    et, ft, _ = _stft_power(y, nfft, hop, window, idx, nband)
+    er, fr, counts, own_r = _stft_power(x, nfft, hop, window, idx, nband)
+    et, ft, _, own_t = _stft_power(y, nfft, hop, window, idx, nband)
     has = counts > 0
     peak = float(max(er.max(), et.max(), 1e-30))
     floor = peak * 10.0 ** (-FLOOR_DB / 10.0)
@@ -232,6 +264,7 @@ def score_mono(x, y, sr, fit=True):
     active[:, ~has] = False
     miss = _excess(np.maximum(er, floor), np.maximum(et, floor))
     over = _excess(np.maximum(et, floor), np.maximum(er, floor))
+    depth = _depth(own_r, own_t)
     excess = miss + over
     rec = _empty()
     rec.update({
@@ -263,6 +296,8 @@ def score_mono(x, y, sr, fit=True):
     live = cam_n > 0
     cam_mean = np.zeros(nband, np.float64)
     cam_mean[live] = (excess * active).sum(axis=0)[live] / cam_n[live]
+    depth_mean = np.zeros(nband, np.float64)
+    depth_mean[live] = (depth * active).sum(axis=0)[live] / cam_n[live]
     # Flatness is texture. A hole has no spectrum to be tonal or noisy, so a cam
     # only votes when both sides are actually carrying power.
     thr = peak * 10.0 ** (-ACTIVE_DB / 10.0)
@@ -280,6 +315,8 @@ def score_mono(x, y, sr, fit=True):
         "worst": float(cam_mean[live].max()),
         "p95": float(np.percentile(fm, 95)),
         "exposed": float(past.mean()),
+        "depth": float(_frame_mean(depth).mean()),
+        "maxdepth": float(depth_mean[live].max()),
         "flat": flat,
         "cams": int(live.sum()),
         "frames": int(frames.size),
@@ -303,10 +340,11 @@ def score(x, y, sr, fit=True):
     out["channel_mismatch"] = int(x.shape[1] != y.shape[1])
     if len(rows) == 1:
         return out
-    keys = ("ear", "miss", "over", "exposed", "flat")
+    keys = ("ear", "miss", "over", "exposed", "flat", "depth")
     for k in keys:
         out[k] = float(np.mean([r[k] for r in rows]))
     out["worst"] = float(max(r["worst"] for r in rows))
+    out["maxdepth"] = float(max(r["maxdepth"] for r in rows))
     out["p95"] = float(max(r["p95"] for r in rows))
     out["gain_db"] = float(np.mean([r["gain_db"] for r in rows]))
     out["gain_rejected"] = any(r["gain_rejected"] for r in rows)
@@ -360,6 +398,7 @@ def _line(rec):
     return (
         f"ear {rec['ear']:6.2f}   miss {rec['miss']:6.2f}   over {rec['over']:6.2f}   "
         f"worst {rec['worst']:6.2f}   p95 {rec['p95']:6.2f}   "
+        f"depth {rec['depth']:6.1f}   maxdepth {rec['maxdepth']:6.1f}   "
         f"exposed {100.0 * rec['exposed']:5.1f}%   flat {rec['flat']:4.2f}   "
         f"ES {_fmt_es(rec['es'])}"
     )
@@ -432,6 +471,9 @@ def self_test():
         print(f"{name:18} {_line(rec)}   {_fmt_gain(rec)}")
         check(abs(parts - rec["ear"]) < 1e-6, f"{name}: miss+over {parts} != ear {rec['ear']}")
         check(np.isfinite(rec["ear"]), f"{name}: ear is not finite")
+        check(np.isfinite(rec["depth"]) and np.isfinite(rec["maxdepth"]),
+              f"{name}: depth is not finite")
+        check(rec["depth"] >= 0.0, f"{name}: depth is negative")
         return rec
 
     n = sr * 2
@@ -509,9 +551,19 @@ def self_test():
     bad = np.fft.irfft(bad_s, n=n)
     mrec = run("high -6 dB", wide, mild)
     brec = run("high -24 dB", wide, bad)
+    deep_s = spec.copy()
+    deep_s[high] *= 10.0 ** (-60.0 / 20.0)
+    drec = run("high -60 dB", wide, np.fft.irfft(deep_s, n=n))
     check(brec["ear"] > mrec["ear"] + 1.0,
           f"deeper cut did not score worse ({brec['ear']:.2f} vs {mrec['ear']:.2f})")
     check(mrec["ear"] > 0.3, f"-6 dB cut was inaudible to EAR ({mrec['ear']:.2f})")
+    # The property `depth` exists to have: past 40 dB the bounded score stops moving, so three
+    # cuts that a listener can rank have to keep ranking on the uncapped column.
+    check(mrec["depth"] < brec["depth"] < drec["depth"],
+          f"depth did not rank the cuts ({mrec['depth']:.1f} / {brec['depth']:.1f}"
+          f" / {drec['depth']:.1f})")
+    check(drec["depth"] > brec["depth"] + 1.0,
+          f"depth saturated on the deep cut ({drec['depth']:.1f} vs {brec['depth']:.1f})")
 
     extra = _bandpass(rng.normal(size=n), sr, 200.0, 8000.0)
     extra *= np.sqrt(np.mean(wide * wide) / max(float(np.mean(extra * extra)), 1e-30))
