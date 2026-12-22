@@ -1168,8 +1168,11 @@ because an allocation that changes is a different codec and not a faster one:
   still what ships until this decodes on Roblox.
 - **High-frequency efficiency.** Two thirds of all audible error on `cursedseptember` sits
   in 5-10 kHz, where that band pays 1.75x its share of damage per bit, and 10-14 kHz pays
-  5.8x. Whether that's the waterfill bias, the uniform band widths, or the mask's HF slopes
-  is a decision `hf_audit.py` was written to make, not yet made.
+  5.8x. One of the three explanations is out, and measured out: above 14 kHz the mask is present on
+  43% of `_cat15hf`'s band-frames and 18% of `_soup15`'s, and everywhere else the threshold is
+  `QUIET_FLOOR_DBFS` and so is a constant rather than a slope (`_dead_signal.py`, `_mask_slope.py`).
+  There is no HF mask slope to blame on that material, so what is left is the waterfill's bias and the
+  uniform band width. The decision `hf_audit.py` was written to make is still not made.
 - **The decoder's cost is only half measured.** Every number above is bits and sound, but the
   player pays a *sine* for each coefficient it plays, so a codec that sounds the same while
   leaving more bins dead is cheaper to run. `vector_hits.py` scores that axis now (sines per
