@@ -989,6 +989,35 @@ trick that costs side info is charged **inside** the budget or the comparison do
   curve.
 
 
+- **The mask's shape is a set of dials now, and three of them cannot reach a shipping file.**
+  `SLOPE_LEVEL_DB` (does the skirt steepen with masker level), `SLOPE_CF_DB` (does it depend on
+  where the masker sits), `PROBE_FLAT_DB` (does the band being masked matter on its own side) and
+  `FORWARD_MASK_DB` with `FORWARD_DECAY_DB` (does a loud frame keep masking after it ends) are
+  module constants, neutral at 0.0, so dial off is one number and every byte. `_mask_shape.py`
+  screens them by asking the allocator whether it changes its mind before any file is written, and
+  `_mask_gate.py` proves dial-off byte identity against a second checkout. What that found:
+  **the three simultaneous dials do not move the bin path's threshold at all**, which is what
+  `_mask_shape.py` now prints as a line instead of an absent line. `mask_db` never reads them, and
+  the reason it cannot is the reason the cumsum is there: a kernel linear in ERB-rate distance is
+  rank-1, and a slope that varies by masker is not. They belong to `--erb-mask` and to nothing else,
+  and any future claim about them has to say so. Rate-matched at 24 kbit/s, level and place stay
+  within +-0.02 dB of off (place reads +-0.2 at 0.6 dB per 10 ERB, which is noise next to what a
+  band geometry change buys). Forward masking is the opposite result and it is a
+  cost: -0.09 to -0.28 dB on `_cat15hf.wav` and -0.64 to -1.18 dB on `_soup15.wav`, at every
+  setting tried, on both paths, and on the `audible` ruler as well as gain-fitted ES. It is kept as
+  a dial and not a default. The reason is in `_forward_hold` itself: the decay is measured against
+  the mask and not against the frame's own level, so material that lands 70 dB quieter than a
+  transient keeps the lift pinned at the cap for tens of hops, and that is a tax and not a mask.
+
+- **A mask change that scores well on `audible` and nearly flat on ES is the signature of hiding,
+  not of coding, and that is why both rulers are printed together.** `PROBE_FLAT_DB` at -2.0 is the
+  one shape dial that reads as a gain, +0.1 dB of gain-fitted ES against +0.79 and +0.33 dB on
+  `audible` across the two fixtures. That gap is what it looks like when the same error is moved
+  under a mask that is now believed to be wider: `audible` scores the residual against the *off*
+  arm's threshold precisely so an arm cannot grade itself with its own change, so a bigger number
+  there means less audible error and says nothing about whether the mask is right. Only a listening
+  test settles that, and this README does not pretend this table did.
+
 ## Speed
 
 The encoder is the slow part, and the profile was not where I expected. Analysis is ~60x

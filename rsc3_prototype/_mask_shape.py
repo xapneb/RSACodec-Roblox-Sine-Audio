@@ -57,18 +57,21 @@ def set_dials(dial):
 
 
 def arms(psycho):
-    """The dials reachable on this path.
+    """Every dial, on every path.
 
     The signed ones are listed twice, once each way. A dial is a question here and not a claim, and
     which direction it pays in is exactly the part that has never been measured.
+
+    Nothing is filtered by path. The simultaneous dials only ever reach the band model, and listing
+    them on the bin path too is what makes that visible as a line that says so, rather than as an
+    absent line that a reader has to guess the meaning of.
     """
     out = []
-    if str(psycho) == "erb":
-        for key, tag, val in (("SLOPE_LEVEL_DB", "level slope", 0.15),
-                              ("SLOPE_CF_DB", "place slope", 0.6),
-                              ("PROBE_FLAT_DB", "probe flatness", 2.0)):
-            for s in (+1.0, -1.0):
-                out.append((f"{tag} {s * val:+.2f}", {key: s * val}))
+    for key, tag, val in (("SLOPE_LEVEL_DB", "level slope", 0.15),
+                          ("SLOPE_CF_DB", "place slope", 0.6),
+                          ("PROBE_FLAT_DB", "probe flatness", 2.0)):
+        for s in (+1.0, -1.0):
+            out.append((f"{tag} {s * val:+.2f}", {key: s * val}))
     for amount, decay in ((3.0, 2.0), (6.0, 1.5), (3.0, 0.5)):
         out.append((f"forward {amount:.0f} dB over {decay:.1f} per hop",
                     {"FORWARD_MASK_DB": amount, "FORWARD_DECAY_DB": decay}))
