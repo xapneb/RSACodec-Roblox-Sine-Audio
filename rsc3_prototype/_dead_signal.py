@@ -170,6 +170,13 @@ def main():
     closed = both & ~saleable
     outbid = both & saleable
     gap = floor[:, None] - level
+    # Where the threshold is the floor and not a mask, nothing is masked: a bin there is for sale
+    # because it clears -120 rather than because a masker was cleared out of its way. A band is on the
+    # floor when every one of its bins is, which is the same question as "did any masker reach here".
+    floor_bin = thr3 <= r3.QUIET_FLOOR_DBFS + 1e-9
+    floor_band = floor_bin.all(axis=2)
+    edge = np.array([hz[k] for k in range(nb)])
+    regions = [(2e3, 4e3, "2-4k"), (4e3, 8e3, "4-8k"), (8e3, 14e3, "8-14k"), (14e3, 2.4e4, "14-24k")]
 
     print(f"{os.path.basename(src)}  {nfr} frames  {a.bitrate} kbit/s  "
           f"{width}-bin bands x {nb}   --no-ms, one channel   budget {budget:.0f} b/f{caveat}")
@@ -183,11 +190,15 @@ def main():
         print(f"      outbid by median {float(np.median(s)):5.1f} dB "
               f"({float(np.median(s)) / STEP:.1f} planes), "
               f"p10 {float(np.percentile(s, 10)):5.1f}, p90 {float(np.percentile(s, 90)):5.1f}")
-        edge = np.array([hz[k] for k in range(nb)])
-        regions = [(2e3, 4e3, "2-4k"), (4e3, 8e3, "4-8k"), (8e3, 14e3, "8-14k"),
-                   (14e3, 2.4e4, "14-24k")]
         print("      by region:", "  ".join(
             f"{lab} {int(outbid[:, (edge >= lo) & (edge < hi)].sum())}"
+            for lo, hi, lab in regions))
+    if floor_band.any():
+        print(f"      no masker reached this band, its threshold is {r3.QUIET_FLOOR_DBFS:.0f} "
+              f"dBFS: {int(floor_band.sum())} of {int(floor_band.size)} band-frames "
+              f"({float(floor_band.mean()) * 100:.0f}%)")
+        print("      by region:", "  ".join(
+            f"{lab} {float(floor_band[:, (edge >= lo) & (edge < hi)].mean()) * 100:3.0f}%"
             for lo, hi, lab in regions))
 
     if a.dump:

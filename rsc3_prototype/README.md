@@ -409,6 +409,39 @@ trick that costs side info is charged **inside** the budget or the comparison do
    above, which is the tie those runs print about; the arms agree with each other, and the guard is what
    says so.
 
+   **Above roughly 12 kHz the mask is not deciding anything, because most of it is not there.** Two
+   readings, both taken on every frame rather than one. `_mask_slope.py` measures the threshold's step
+   between adjacent bands on the coding grid and asks which axis that step lives in, since a slope
+   measured in one axis and applied in the other is 15% off and is the failure `_erb_rate` was written
+   to stop:
+
+   | file | masked adjacent band pairs | step dB/ERB, p10 / median / p90 | sitting at -10 +/- 0.5 | the same step per octave |
+   |------|-------------------------:|--------------------------------:|-----------------------:|-------------------------:|
+   | `_cat15hf` | 15,884 of 22,239 | -10.01 / -9.03 / +5.02 | 48.6% | -63.9 / -56.8 / +31.2 |
+   | `_soup15` | 9,752 of 22,239 | -10.01 / -9.39 / +4.87 | 49.7% | -63.8 / -57.9 / +29.8 |
+
+   Half the steps land exactly on `spread_up`'s 10 dB/ERB, and nothing in the octave column comes
+   anywhere near it, so the model is using the axis it says it is and the axis error is not present.
+   The honest shape is that it is not the whole curve: the median is -9.0 rather than -10.0 and the mean
+   is -4.6, because where two maskers overlap, or a masker sits in the upper band, the step flattens or
+   turns positive.
+
+   Then what it covers, which is the half that decides. `_dead_signal.py` prints this on the same runs:
+   band-frames where every bin's threshold is `QUIET_FLOOR_DBFS`, which by that constant's own meaning
+   is "no masker reached here".
+
+   | file | rate | band-frames on the floor | 2-4k | 4-8k | 8-14k | 14-24k |
+   |------|-----:|-------------------------:|-----:|-----:|------:|-------:|
+   | `_cat15hf` | 24k | 6,354 of 22,592 (28%) | 0% | 1% | 16% | **57%** |
+   | `_soup15` | 24k | 12,470 of 22,592 (55%) | 17% | 17% | 59% | **82%** |
+   | `_cat15hf` | 12k | 3,108 of 11,296 (28%) | 0% | 1% | 17% | **57%** |
+
+   So above 14 kHz most of these frames carry a threshold that is a constant and not a measurement, and
+   a bin is for sale there because it clears -120 dBFS rather than because anything masked it out of the
+   way. Which is the reason the high-frequency question cannot be answered by retuning: in that region
+   the model's silence *is* the decision, so a proposal there has to say what takes the floor's place,
+   and not by how many dB.
+
    The number to watch is `short by`, not whether the mask is broken. It says how far below the frame's
    cheapest plane a band's price sat, so if fill ever stops covering these bands, that is what a fix
    has to close.
