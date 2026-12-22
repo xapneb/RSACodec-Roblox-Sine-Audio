@@ -122,6 +122,17 @@ The codec's quality is decided by three numbers and one window:
    0.00437 scale. The codec's masker list is not an input. Flatness is its own column,
    so a tone replaced by noise shows up there and is not charged as a hole.
 
+   `ear` is bounded on purpose - a miss is charged at most `CAP_DB`, 40 dB, so the worst-cam
+   column below stops at 39.0 on every row, and any hole deeper than that is the same number.
+   The score now also prints `depth` and `maxdepth`, measured on each cam's *own* power with no
+   cap and no skirt. The skirt is what actually flattened depth, not the cap alone: a cam's
+   excitation cannot fall below what its neighbours leak into it, so deleting a band and
+   attenuating it 90 dB print one excitation. Read depth as an ordering and a delta, not as
+   dBFS - the ratio is scale-free, the absolute figure claims nothing. On the 6 / 24 / 60 dB
+   high cuts the self-test runs, `ear` says 1.5 / 6.9 / 10.7 while `maxdepth` says
+   3.4 / 22.5 / 59.0 against a true 6 / 24 / 60. The bounded columns are unchanged, so no
+   published EAR figure has to be re-read.
+
    `rsc3_ear.py --self-test` builds the two cases ES gets backwards:
 
    | probe | ES | EAR | worst cam |
@@ -328,6 +339,32 @@ trick that costs side info is charged **inside** the budget or the comparison do
   word)` leaving nothing over - meaning `block_shape`'s power mean over a 4-band word, not the cap,
   was what put them there. That is why the capped arm in the table above still shows +13 to +21 dB:
   the block leaks, and grouping is the open question, not the ceiling.
+   The ceiling was last argued on `moz` / `phone` / `final`, and none of those are in this checkout,
+   so the call was re-run on what is here: `_cat15hf.wav`, which carries HF, and `_soup15.wav`.
+   32-bin bands, one channel, `--pvq`, rate-matched against the same `--bitrate` target, with
+   `fill_audit.py --arms off,flat,capped,shape`. EAR lower is better:
+
+   | file | rate | off | flat | capped | shape | capped fill field |
+   |------|-----:|----:|-----:|-------:|------:|------------------:|
+   | `_cat15hf` | 12k | 9.84 | 9.44 | 6.34 | **2.13** | 40.2% |
+   | `_cat15hf` | 24k | 4.40 | 4.36 | 4.46 | **1.39** | 17.3% |
+   | `_soup15` | 12k | 7.45 | 5.64 | 7.27 | **3.69** | 18.6% |
+   | `_soup15` | 24k | 3.89 | 3.04 | **4.03** | **2.55** | 5.7% |
+
+   Capped loses to the shipped law on every arm at every rate, and on `_soup15` at 24 k it scores
+   worse than filling nothing at all. So the ceiling stays out, and "put it back, it costs nothing"
+   is wrong twice: it costs 17% of the file at 24 k and 40% at 8-12 k, and buys a worse score.
+
+   What was read out of that table as a mask violation is mostly not one. `_worst_bin.py` prints the
+   bins behind the worst number, and for the shipped arm at 24 kbit/s every one of them sits at
+   `thr = -120.0`, which is `QUIET_FLOOR_DBFS`, while the bin's *own* level is -46 to -59 dBFS. On a
+   dead band the mask has nothing to say about, "level above threshold" is therefore the source's own
+   audibility: the source is itself about 65 dB over its own floor, and so is the fill. That is why
+   +64.8 dB appears unchanged across arms and files. The `over` and `worst` columns above are quoted
+   correctly, but they read correctly only as distance from the mask, and on an unmasked band that is
+   not a statement about the codec's error. What it does point at sits upstream of the filler: those
+   bands carry -46 to -59 dBFS of real signal and were given 0 bits, which is an allocation question,
+   not a fill question. Nothing here changes `band_fill_level`.
 
 - **A shaped fill rides on top of the flat word, and it is on whenever `--fill` is on.** The flat word
   has a geometric problem, not a tuning one. A dead run on this material is routinely dozens of bands
