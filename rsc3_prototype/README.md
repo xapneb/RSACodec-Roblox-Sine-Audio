@@ -366,6 +366,32 @@ trick that costs side info is charged **inside** the budget or the comparison do
    bands carry -46 to -59 dBFS of real signal and were given 0 bits, which is an allocation question,
    not a fill question. Nothing here changes `band_fill_level`.
 
+   **That sentence was a guess, and the census retires it.** `_dead_signal.py` runs the encoder, keeps
+   the writer's own per-frame band depths, and sorts every dead band that was still carrying signal by
+   which door shut on it: the mask, or the auction. The guard is the shipped `band_bits` re-solved on
+   the recorded geometry, so probe and codec cannot silently part ways; on this material it differs
+   in 3 of 22,592 band-frames by one plane, which the probe prints rather than hides. Verified on four
+   runs, `--no-ms`, one channel, rate-matched to the printed `--bitrate` target:
+
+   | file | rate | floor dB | dead and above -80 dBFS | mask closed it | for sale, lost | median short of floor |
+   |------|-----:|---------:|------------------------:|---------------:|---------------:|----------------------:|
+   | `_cat15hf` | 24k | -25.5 | 14,750 of 22,592 | 1,476 | **13,274** | 28.6 dB |
+   | `_cat15hf` | 12k | -21.9 | 7,880 of 11,296 | 278 | **7,602** | 27.8 dB |
+   | `_soup15` | 24k | -34.3 | 7,443 of 22,592 | 401 | **7,042** | 34.2 dB |
+   | `_soup15` | 12k | -28.4 | 4,385 of 11,296 | 111 | **4,274** | 33.5 dB |
+
+   So the mask is not what turns these bands off: it closes 2 to 10 percent of them. The rest were for
+   sale and were outbid, by a median of 28 to 34 dB, which is five of the band's own bit-steps and not
+   a rounding error. Two things follow, and they are not the same claim. Covering them is what the fill
+   field buys, and the score that ranks that field best of the four arms is the evidence the trade is
+   deliberate rather than an oversight. And on `_cat15hf` it is an HF problem: 5,296 of those 13,274 sit
+   above 14 kHz, the largest single region, which is the same starved HF that the high-frequency policy
+   question asks about, seen from the allocator's side instead of the decoder's.
+
+   The number to watch is `short by`, not whether the mask is broken. It says how far below the frame's
+   cheapest plane a band's price sat, so if fill ever stops covering these bands, that is what a fix
+   has to close.
+
 - **A shaped fill rides on top of the flat word, and it is on whenever `--fill` is on.** The flat word
   has a geometric problem, not a tuning one. A dead run on this material is routinely dozens of bands
   wide, and one level plus one *straight* slope has to follow a mask curve that is not straight.
