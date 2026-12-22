@@ -777,6 +777,47 @@ def ear_filter_share_db(level_db, hz, share=0.5):
     return float(share) * gdb[:, g]
 
 
+# ---------------------------------------------------------------- price reference
+# The rank is `band_level - 6.02*(b-1)` with nothing subtracted unless a caller hands `share_db`
+# in, and no caller on the scalar path does. So a frame's auction is a race in absolute dBFS, and
+# material that rolls off - everything, at some rate - loses the top octaves by the size of its own
+# spectrum and not by the size of its audibility. That is what the census saw as bands "outbid by
+# 28 to 34 dB", and it is why retuning the threshold could not reach it: the threshold is a legality
+# test, and a floor of -120 dBFS makes a quiet high band *more* sellable, never less.
+#
+# The reference is the band's own level averaged over the frames of the channel, and `PRICE_REF_SHARE`
+# says how much of that tilt leaves the price. It is a dial and not a model: the knee measured by
+# `_hf_ref.py` is around 0.3, which is about a third of the natural roll-off, and past 0.45 the file
+# starts buying treble with midband audibility. At 1.0 it is a disaster - 8 dB of error on
+# `_cat15hf.wav` - and a reference that is applied whole is the mistake the first pass made.
+#
+# What is deliberately absent is a header field. The allocation is written into every stream, so the
+# decoder never sees the reference: this changes which bits are bought, not what is read back, and
+# a file it writes decodes on the old decoder. It also costs nothing, because the encoder computes
+# it from the same `A` it was given and needs no second pass beyond the one it already does.
+PRICE_REF_SHARE = 0.0           # fraction of the long-term band tilt taken off the price
+PRICE_REF_REF = "mean"          # mean or median over frames; mean is what the knee was measured with
+
+
+def price_ref_db(band_level_db, share=None, how=None):
+    """The price reference, one value per coefficient, or None when the dial is off.
+
+    `band_level_db` is what `allocate` prices on, so the reference is taken on the same quantity and
+    not on a proxy for it. Averaging over frames is what makes it a reference and not a running
+    level: it must not move with the frame it is correcting, or it stops being a shape and starts
+    being a gain.
+    """
+    s = PRICE_REF_SHARE if share is None else float(share)
+    if s == 0.0:
+        return None
+    how = PRICE_REF_REF if how is None else how
+    if how == "median":
+        ref = np.median(band_level_db, axis=0)
+    else:
+        ref = np.mean(band_level_db, axis=0)
+    return np.broadcast_to(s * ref, band_level_db.shape)
+
+
 def waterfill_select(A_db, threshold_db, band_level_db, budget_bits, max_bits=MAX_BITS_PER_COEF,
                      share_db=None):
     """
@@ -872,8 +913,16 @@ def allocate(A, sr, budget_bits, psycho=True, edges=None, search=False,
     blevel = _band_level_db(A_db, edges)
     bl = np.maximum(blevel, thr)
     if search:
+        if PRICE_REF_SHARE:
+            # The bisection prices and counts with the same quantity - room = (S - floor)/6.02 -
+            # so there is no rank to subtract a reference from. A dial that is honoured on one
+            # path and quietly ignored on the other is how a rate search stops matching the
+            # encoder, so it is refused here rather than averaged out later.
+            raise ValueError("PRICE_REF_SHARE is set, and the bisection path cannot carry a price "
+                             "reference. Drop the dial or run without search=True.")
         return _waterfill_all(A_db, thr, bl, budget_bits)
-    return waterfill_select(A_db, thr, bl, budget_bits).astype(int)
+    return waterfill_select(A_db, thr, bl, budget_bits,
+                            share_db=price_ref_db(bl)).astype(int)
 
 
 def quantise(A, bits, edges=None):

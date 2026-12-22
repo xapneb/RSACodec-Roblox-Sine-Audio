@@ -621,6 +621,16 @@ def main():
                          "signal-to-masker ratio through the fields it already writes. Encoder only, "
                          "like --temporal-mask: the decision lands in b, which is already in the "
                          "file, so no header bit and no old file moves. Combine with either geometry")
+    ap.add_argument("--price-ref", dest="price_ref", type=float, default=None, metavar="SHARE",
+                    help="price each band against its own long-term level instead of against "
+                         "absolute dBFS, taking SHARE of that tilt off the rank. The top octaves "
+                         "lose the auction by the size of the spectrum roll-off and not by the size "
+                         "of their audibility, which is what the census read as bands being outbid "
+                         "by 28 to 34 dB. Encoder side only, and cheap for it: the allocation is "
+                         "already in the file, so the decoder never sees this, and no header bit "
+                         "and no old file moves. 0.15 to 0.30 is the measured span; past 0.45 the "
+                         "file starts buying treble with midband audibility. Scalar path only - "
+                         "with --pvq the price goes through the auditory filter instead")
     ap.add_argument("--erb-open", dest="erb_open", type=float, default=None, metavar="DB",
                     help="partial masking for --erb-mask: no band's threshold may rise within DB "
                          "dB of that band's own power, so a band with signal in it keeps a ladder "
@@ -778,6 +788,18 @@ def main():
     elif args.erb_open is not None:
         raise SystemExit("--erb-open loosens the ERB-domain mask, which --erb-mask is what runs")
     r3.TEMPORAL_MASK = float(args.temporal)
+    r3.PRICE_REF_SHARE = 0.0 if args.price_ref is None else float(args.price_ref)
+    if args.price_ref is not None:
+        if args.pvq:
+            raise SystemExit("--price-ref changes the scalar rank, and --pvq prices each band "
+                             "through the auditory filter instead of through its own level. One "
+                             "price model, not both")
+        if args.blind:
+            raise SystemExit("--price-ref with --blind still only moves the rank, so it would "
+                             "work, but it is the one dial worth running against a mask")
+        print(f"   price reference: {args.price_ref:.2f} of the long-term band tilt taken off the "
+              f"rank (encoder side only; the allocation is what the file carries, so the decoder "
+              f"never sees this)", flush=True)
     if args.ms is None:
         args.ms = nch == 2
     if args.ms and nch != 2:

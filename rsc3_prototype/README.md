@@ -1018,6 +1018,53 @@ trick that costs side info is charged **inside** the budget or the comparison do
   there means less audible error and says nothing about whether the mask is right. Only a listening
   test settles that, and this README does not pretend this table did.
 
+- **The high-frequency deficit is a price reference, the reference does not pay, and what is left
+  after it is the container.** Three things, in the order they were found.
+
+  **The floor is not the decision.** `_price_chunk` sells a bit at `band_level - 6.02*(b-1)` and the
+  threshold enters only as `legal = (thr < level) & (A > thr)`, so a threshold of -120 dBFS makes a
+  quiet high band *more* sellable, never less, and never enters the rank. The census's "outbid by 28
+  to 34 dB" is therefore a race in absolute dBFS, and nothing in the mask region decides it - which
+  is why a proposal here had to say what takes the floor's place and not by how many dB. The answer
+  is that it takes nothing's place. `_hf_floor.py` also corrects `hf_audit.py`, whose `eff` column
+  scores a residual against that same constant: 34 to 58% of the audible error above 10 kHz is
+  charged to frames where no masker reached, so `eff` there reads 3.55 / 4.07 / 3.04 where the
+  masked-only version reads 2.35 / 1.97 / 1.28, and the instrument's case for "high bands overpay"
+  was about half artifact. It reproduces `hf_audit`'s own columns exactly before splitting them.
+
+  **The reference is a dial and it was screened before it was encoded.** `--price-ref SHARE` prices
+  each band against its own long-term level, taking SHARE of the natural roll-off off the rank. It
+  is the cheapest possible change: it is computed inside `allocate` from the channel it is handed, so
+  it needs no header, no second pass, and **the decoder never sees it** - the allocation is already
+  in the file. 15 of 15 byte cells are identical to `ffdd2e1` with the dial off (`_flagoff_gate.py`).
+  `_hf_ref.py` screened it on the allocation alone and the knee looked real: at 512 b/f, total
+  audibility flat to +0.2 dB while audibility above 10 kHz rose 0.4 to 1.8 dB, with ES unmoved, at
+  shares 0.15 to 0.30. Past 0.45 it collapses, and at 1.0 the whole tilt goes into the price and
+  error is 8 dB worse.
+
+  **Through the container the sign reverses, and it reverses monotonically.** `_price_ref_ab.py`
+  runs both arms through `encode_channel` on one budget ladder with the ruler pinned to the off arm,
+  read at 24 kbit/s per channel, `--no-ms`, one channel, fill on:
+
+  | share | `_cat15hf` gain-fitted ES | audible | `_soup15` gain-fitted ES | audible |
+  |------:|--------------------------:|--------:|-------------------------:|--------:|
+  | 0.15 | -0.33 | -0.26 | -0.18 | -0.20 |
+  | 0.30 | -0.95 | -0.96 | -0.40 | -0.64 |
+  | 0.45 | -2.00 | -2.41 | -0.69 | -1.29 |
+
+  It does move bits. At 256 planes on `_cat15hf` it takes 10-14 kHz from 4.9 to 17.5 planes per frame
+  and 14-18 kHz from 1.5 to 8.8, exactly as the screen predicted. What it does not do is come free:
+  the same 256-plane frame writes 1312.7 b/f off and 1373.0 b/f on, +4.6%, and on `_soup15` 1173.3 to
+  1245.3, +6.1%. Buying 3 planes per frame of treble costs about 70 b/f of file, so a plane decision
+  in this region is amplified into bytes by roughly fifteen to one, and that is the whole loss. It is
+  kept as a dial, off, because it is a real answer to a real question.
+
+  **The remaining part is inferred and not settled:** if the loss is the side info and not the
+  spending, then the lever left in that region is how cheaply a quiet high band can be *described*,
+  not how its bits are priced. `_covered.py` already said these bands come back at their own level
+  within a fraction of a dB, so this is about the fields and not the mantissas. It says nothing
+  about what is audible there, which no ruler in this repo has settled.
+
 ## Speed
 
 The encoder is the slow part, and the profile was not where I expected. Analysis is ~60x
