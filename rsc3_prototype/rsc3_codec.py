@@ -432,6 +432,41 @@ _MASK_EDGES_CACHE = {}
 ERB_OPEN_DB = None
 
 
+# ------------------------------------------------------- mask shape dials
+# Three questions about the SHAPE of the masking curve rather than its strength: does the skirt
+# steepen with masker level, does it depend on where the masker sits, and does the band being
+# masked matter on its own side. All three live on the band-domain model, because that is the only
+# one of the two that writes the skirt as a matrix: the bin model's kernel is rank-1 by design
+# (see `mask_db`, where the cumsum replaced a 35M-element tensor), and a slope that varies by
+# masker is not rank-1. So these dials are unreachable on the shipping bin path without giving up
+# that speedup, which is why they are here and not there, and why anything measured with them is
+# about `--erb-mask` and not about a file that ships.
+#
+# Each is a single signed scalar, neutral at 0.0, so that "dial off" is one number and reproduces
+# every byte. The reference constants beside them are not measurements; they exist so that a
+# nonzero value says which way the curve moved and from where.
+SLOPE_LEVEL_REF_DB = -30.0     # a masker here carries the shipping slope
+SLOPE_LEVEL_DB = 0.0           # extra dB/ERB upward per 10 dB of masker level above the reference
+SLOPE_CF_REF_ERB = 23.1        # the middle of the ERB-rate axis, about 1.9 kHz at this geometry
+SLOPE_CF_DB = 0.0              # extra dB/ERB upward per 10 ERB of masker centre above the middle
+PROBE_FLAT_DB = 0.0            # offset charged on the PROBE side by its own tonality, +tonal -noise
+
+
+def _slope_up(masker_db, z, spread_up):
+    """The upward skirt's slope, dB per ERB, one value per masker per frame.
+
+    `SLOPE_LEVEL_DB` is the level question: a loud masker's skirt is not the same shape as a quiet
+    one's, and which way this goes is not assumed - it is what a run with the dial on either side
+    says. `SLOPE_CF_DB` is the same question about place. Both add to `spread_up` only, so the
+    downward skirt keeps the constant it ships with and a dial set to zero returns that exactly.
+    """
+    s = spread_up + SLOPE_LEVEL_DB * (masker_db - SLOPE_LEVEL_REF_DB) / 10.0 \
+        + SLOPE_CF_DB * (z - SLOPE_CF_REF_ERB) / 10.0
+    # A slope that came out negative would make the skirt rise with distance, which is what a dial
+    # set backwards looks like. It is clamped rather than trusted.
+    return np.maximum(s, 0.0)
+
+
 def _mask_band_edges(n_coefs, sr, dz=_MASK_DZ):
     key = (int(n_coefs), float(sr), float(dz))
     edges = _MASK_EDGES_CACHE.get(key)
@@ -510,11 +545,37 @@ def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
     # Maskers BELOW a probe mask UPWARD, and that skirt is the shallow one: same convention as
     # mask_db, where d = z_probe - z_masker > 0 takes spread_up. With d read the other way the
     # matrix flips the two slopes and a tone hides its upper neighbours at 25 dB/ERB.
-    att = np.where(d >= 0.0, spread_down * d, spread_up * (-d))
-    W = 10.0 ** (-0.1 * att)
-    np.fill_diagonal(W, 0.0)
-    exc = (10.0 ** (masker_db / 10.0)) @ W.T
+    if SLOPE_LEVEL_DB or SLOPE_CF_DB:
+        # A slope that varies by masker is not one matrix any more: the level dial makes it a
+        # function of (frame, masker), so the kernel becomes a per-frame tensor. At 46 mask bands
+        # that is about 750k floats for this file, which is why the model is allowed to do it.
+        #
+        # The axes are the trap here, and `d` is what keeps them honest: it is indexed (probe,
+        # masker), so broadcasting the slope onto its last axis is what puts one slope value per
+        # masker and not one per probe. Getting that backwards raises no exception and disagrees
+        # with the right kernel by about 0.5-0.9 dB on the loudest frames of `_soup15.wav` at these
+        # dial values, which is small enough to read as a tuning difference and far too large to
+        # ship on a guess. `_mask_gate.py` is what settles it, against a loop that has to name its
+        # axes to exist.
+        slope = _slope_up(masker_db, z, spread_up)                  # (frames, maskers)
+        att = np.where(d >= 0.0, spread_down * d, (-d) * slope[:, None, :])
+        W = 10.0 ** (-0.1 * att)
+        i = np.arange(d.shape[0])
+        W[:, i, i] = 0.0                                             # self is excluded, same rule
+        exc = np.einsum("fm,fpm->fp", 10.0 ** (masker_db / 10.0), W)
+    else:
+        att = np.where(d >= 0.0, spread_down * d, spread_up * (-d))
+        W = 10.0 ** (-0.1 * att)
+        np.fill_diagonal(W, 0.0)
+        exc = (10.0 ** (masker_db / 10.0)) @ W.T
     exc_db = 10.0 * np.log10(np.maximum(exc, 1e-30)) + 10.0 * np.log10(scale)
+    if PROBE_FLAT_DB:
+        # The tonality the shipping model charges the MASKER, charged on the band being masked
+        # instead. A tonal probe is a concentrated probe, so the same masker noise hides under it
+        # more easily; a noise-like probe is spread over the band and has nowhere to hide. Which
+        # way the dial goes is the measurement, and it is signed. The guard keeps the dial-off path
+        # on exactly the shipped arithmetic.
+        exc_db = exc_db + PROBE_FLAT_DB * tau
     if open_db is not None:
         # A band keeps its ladder: its threshold may rise, but never past `pwr_db - open_db`,
         # so there is always a step of room left to buy in a band that has signal in it.
@@ -548,6 +609,9 @@ def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, **kw):
     m = np.atleast_2d(m) if A_db.ndim > 1 else m
     if A_db.ndim > 1 and TEMPORAL_MASK > 0.0:
         m = m - _attack_cut(A_db, TEMPORAL_MASK)[:, None]
+    if A_db.ndim > 1 and FORWARD_MASK_DB > 0.0 and FORWARD_DECAY_DB > 0.0:
+        # Both dials have to be set, because a cap with no decay is a hold over the whole file.
+        m = m + _forward_hold(m, FORWARD_MASK_DB, FORWARD_DECAY_DB)
     # The erb arm is the mask alone. The bin arm is floored where the bin model goes quiet on a
     # frame with no peak to be, which is the only thing that keeps silence from looking legal.
     return m if erb else np.maximum(floor, m)
@@ -580,6 +644,37 @@ TEMPORAL_MASK = 0.0
 # steepest slope the ear reads as a onset rather than a tremolo, and the cut saturates there so a
 # frame that only half qualifies pays half.
 ATTACK_RISE_DB = 6.0
+
+
+# Forward masking, the other half of the same temporal picture. `_attack_cut` gives the bits BACK
+# to a frame that just arrived; nothing gives the frame that follows a loud one its threshold, and
+# a loud frame does keep masking for a few hops after it ends. The shape is a hold that decays: the
+# mask's own level is held across frames, and whatever of it is still above the current frame's
+# mask is added, up to a cap.
+#
+# It needs two numbers, and both are dials rather than claims. `FORWARD_MASK_DB` is the cap, the
+# most a following frame's threshold may be lifted, and `FORWARD_DECAY_DB` is the hop it survives
+# over, which is what stops a single transient from raising threshold for the rest of the file.
+# The cap exists because a hold is not free: lift a following frame's threshold over its own level
+# and that band closes and decodes as silence, which is the failure this line has to be measured
+# for before it is worth anything. Both off is zero, and zero is the shipped file.
+FORWARD_MASK_DB = 0.0
+FORWARD_DECAY_DB = 0.0
+
+
+def _forward_hold(m_db, amount, decay_db):
+    """dB to add to each frame's threshold, from the mask that is still holding from earlier ones.
+
+    A loop over frames is the whole point: a hold is a recursive quantity and a vectorized rewrite
+    of it is a different model. The frames here are one file's, so the cost is one pass.
+    """
+    nfr = m_db.shape[0]
+    lift = np.zeros_like(m_db)
+    hold = m_db[0].copy()
+    for t in range(nfr):
+        hold = np.maximum(m_db[t], hold - decay_db)
+        lift[t] = np.minimum(amount, np.maximum(hold - m_db[t], 0.0))
+    return lift
 
 
 def _attack_cut(Xdb, amount):
