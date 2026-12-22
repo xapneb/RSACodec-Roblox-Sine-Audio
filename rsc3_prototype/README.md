@@ -382,11 +382,32 @@ trick that costs side info is charged **inside** the budget or the comparison do
 
    So the mask is not what turns these bands off: it closes 2 to 10 percent of them. The rest were for
    sale and were outbid, by a median of 28 to 34 dB, which is five of the band's own bit-steps and not
-   a rounding error. Two things follow, and they are not the same claim. Covering them is what the fill
-   field buys, and the score that ranks that field best of the four arms is the evidence the trade is
-   deliberate rather than an oversight. And on `_cat15hf` it is an HF problem: 5,296 of those 13,274 sit
-   above 14 kHz, the largest single region, which is the same starved HF that the high-frequency policy
-   question asks about, seen from the allocator's side instead of the decoder's.
+   a rounding error. And on `_cat15hf` it is an HF problem: 5,296 of those 13,274 sit above 14 kHz, the
+   largest single region, which is the same starved HF that the high-frequency policy question asks
+   about, seen from the allocator's side instead of the decoder's.
+
+   **"Outbid" is not "absent", and that used to rest on a score rather than on the file.** `_covered.py`
+   takes exactly these bands and measures how much band power the decoder actually puts back, on three
+   arms that have to write the same allocation: fill and shape, the flat fill alone, and nothing. Both
+   the budget and the band width have to be pinned, because `auto_width` reads the bits per frame it is
+   handed, and a run asked only for a plane budget is handed a number small enough to pick 64-bin bands
+   where the same file at 24 kbit/s wrote 32, which quietly moves every band under discussion. Median
+   drop in band energy against the source, and what is left of it:
+
+   | file | rate | outbid band-frames | nothing there | flat fill | fill and shape | its spread p10 to p90 | its share over 60 dB down |
+   |------|-----:|-------------------:|--------------:|----------:|---------------:|----------------------:|--------------------------:|
+   | `_cat15hf` | 24k | 13,275 | 68.8 dB | 38.5 dB | **-0.1 dB** | -4.4 to +3.9 | 0.4% |
+   | `_cat15hf` | 12k | 7,602 | 69.7 dB | 39.9 dB | **0.0 dB** | -3.9 to +3.7 | 0.9% |
+   | `_soup15` | 24k | 7,037 | 63.0 dB | 29.2 dB | **3.9 dB** | -0.4 to +9.4 | 0.6% |
+   | `_soup15` | 12k | 4,271 | 64.7 dB | 31.5 dB | **6.1 dB** | +0.1 to +27.8 | 2.4% |
+
+   So the trade is measured and not inferred: the field returns these bands at their own level, within a
+   fraction of a dB, and what it does not return is their content, which is a different complaint and
+   the one the listening test owns. The shape field carries most of that, not the flat word, and it is
+   worth 29 to 40 dB of it. A fraction of a percent at 24 kbit/s, and two at 12, still come back more
+   than 60 dB down, and this probe does not say why. The counts are one band-frame apart from the table
+   above, which is the tie those runs print about; the arms agree with each other, and the guard is what
+   says so.
 
    The number to watch is `short by`, not whether the mask is broken. It says how far below the frame's
    cheapest plane a band's price sat, so if fill ever stops covering these bands, that is what a fix
