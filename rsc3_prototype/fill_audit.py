@@ -40,6 +40,8 @@ import rsc3_ear
 N2 = 4096
 HOP = N2 // 2
 EPS = 0.5                      # dB, the tolerance the level word's own grid leaves
+SILENT_BIN_DB = -80.0          # a bin this quiet is not carrying signal, whatever the word plays
+
 
 
 def capture(src, rate, width, extra, sr=48000, stream="", decoded=""):
@@ -54,8 +56,8 @@ def capture(src, rate, width, extra, sr=48000, stream="", decoded=""):
     capped = "--capped-patch" in extra
     extra = [e for e in extra if e != "--capped-patch"]
 
-    def level(A3):
-        lvl = saved["level"](A3)
+    def level(A3, W=None):
+        lvl = saved["level"](A3, W=W)
         if capped:
             A3 = np.asarray(A3, np.float64)
             nfr, nb, w = A3.shape
@@ -131,6 +133,7 @@ def measure(rec, x, sr, width):
                             psycho=True)[:nfr]
     A3 = A.reshape(nfr, nb, width)
     out = dict(dead=0, runs=0, codes=0, lit_bands=0, filled=0, over=0, worst=0.0,
+               over_silent=0, over_live=0, worst_silent=0.0, worst_live=0.0,
                hole=0.0, hole_n=0, shape_bands=0, fill_bits=0)
     for f in range(nfr):
         b = bits[f]
@@ -155,10 +158,25 @@ def measure(rec, x, sr, width):
         ob = np.repeat(on, width)
         lvl = np.repeat(np.where(on, lv, -200.0), width)
         out["filled"] += int(ob.sum())
+        # Split the violation by whether the bin was carrying anything. An over on a bin whose own
+        # level is silence is not "the fill beat the mask", it is the fill floor playing where the
+        # source has nothing, which is the same defect as a tone in a quiet lead-in and is fixed by
+        # refusing the word, not by capping it.
+        sel = np.flatnonzero(ob)
+        own = 10.0 * np.log10(np.maximum(A3[f].ravel()[sel] ** 2, 1e-300))
         bad = lvl[ob] > thr[f][ob] + EPS
+        quiet = bad & (own <= SILENT_BIN_DB)
         out["over"] += int(bad.sum())
+        out["over_silent"] += int(quiet.sum())
+        out["over_live"] += int((bad & ~quiet).sum())
         if bad.any():
             out["worst"] = max(out["worst"], float((lvl[ob] - thr[f][ob]).max()))
+            if quiet.any():
+                out["worst_silent"] = max(out["worst_silent"],
+                                          float((lvl[ob][quiet] - thr[f][ob][quiet]).max()))
+            if (bad & ~quiet).any():
+                w = lvl[ob][bad & ~quiet] - thr[f][ob][bad & ~quiet]
+                out["worst_live"] = max(out["worst_live"], float(w.max()))
         # what sits in the band, and what the floor replaces it with
         src_db = 10.0 * np.log10(np.maximum((A3[f] ** 2).sum(axis=-1), 1e-12))
         play_db = 10.0 * np.log10(np.maximum(10.0 ** (np.nan_to_num(lv, neginf=-200.0) * 0.1)
@@ -211,6 +229,7 @@ def one(path_mono, rate, arm, width, sr):
             run_bits += 1 + 8 * len(runs)
     m["fill_bits"] += run_bits
     m["bits"] = got["kbps"] * 1000.0 * HOP * nfr_total(rec) / float(sr)
+    m["cover_silent"] = 100.0 * m["over_silent"] / max(m["over"], 1)
     return dict(got, **m)
 
 
@@ -230,7 +249,9 @@ if __name__ == "__main__":
                 continue
             cover = 100.0 * d["lit_bands"] / max(d["dead"], 1)
             print("  %4dk %-6s %6.2f kbit/s  EAR %5.2f  ES %5.2f  dead %6d  lit %5.1f%%  "
-                  "over %4.2f%%  worst %+5.1f dB  hole %+5.1f dB  fill %4.1f%%"
+                  "over %4.2f%%  worst %+5.1f dB  hole %+5.1f dB  fill %4.1f%%  "
+                  "| worst: silence %+5.1f / signal %+5.1f  share-silent %3.0f%%"
                   % (rate, arm, d["kbps"], d["ear"], d["es"], d["dead"], cover,
                      100.0 * d["over"] / max(d["filled"], 1), d["worst"],
-                     d["hole"] / max(d["hole_n"], 1), 100.0 * d["fill_bits"] / max(d["bits"], 1)))
+                     d["hole"] / max(d["hole_n"], 1), 100.0 * d["fill_bits"] / max(d["bits"], 1),
+                     d["worst_silent"], d["worst_live"], d["cover_silent"]))
