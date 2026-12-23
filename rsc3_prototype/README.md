@@ -1059,11 +1059,29 @@ trick that costs side info is charged **inside** the budget or the comparison do
   in this region is amplified into bytes by roughly fifteen to one, and that is the whole loss. It is
   kept as a dial, off, because it is a real answer to a real question.
 
-  **The remaining part is inferred and not settled:** if the loss is the side info and not the
+  **The remaining part is a coding lever.** If the loss is the side info and not the
   spending, then the lever left in that region is how cheaply a quiet high band can be *described*,
   not how its bits are priced. `_covered.py` already said these bands come back at their own level
   within a fraction of a dB, so this is about the fields and not the mantissas. It says nothing
-  about what is audible there, which no ruler in this repo has settled.
+  about what is audible there. Audibility is now settled by a listener and not by a ruler.
+   The earlier claim that the high band could be dropped for free was itself
+   an ES artifact and is dead, because ES is blind to this region - >12 kHz is under 1% of the energy, so
+   "delete it and ES improves" measured the metric and not the ear. The instrument that does work is
+   a loudness-matched blind A/B on a file that actually carries HF content, and `sneeze.wav` does,
+   not in its two-minute average (0.4% HF) but at its transient, where 12-18 kHz runs to about 7% of
+   energy (`_sneeze_clip.py`, `_band_energy.py`). On that clip, with the 0.17 dB level cue removed so
+   the only difference left is spectrum (`_hf_listen_rm.py`), a listener heard the full band win
+   every time. It is audible, and it is the source's own content, so spending to keep 12-18 kHz is
+   justified. Two limits fall out of measuring it instead of asserting it, and both shape the lever:
+
+   - The audible band is 12-18 kHz, not "up to 20 kHz." The recording is band-limited around 18 kHz:
+     18-21 kHz reads -85 to -93 dB across the whole file, which is silence and not quiet audio. So
+     protecting 18-20 kHz would code a band the input never contained; the lever targets 12-18 kHz
+     specifically and leaves 18 kHz+ alone, which is a narrower and cheaper target than "high bands."
+   - It is a source finding, so it protects live bands and not absence. There is audible material up
+     there; that says nothing about dead bands, where the "describe absence cheaper" lever pointed.
+     Live 12-18 kHz content is now worth protecting; cheaper description of dead bands is separate
+     and still open.
 
 ## Speed
 
