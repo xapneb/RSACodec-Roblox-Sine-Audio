@@ -39,7 +39,7 @@ def _unstack(X3, edges, W):
 
 def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pvq=False,
                    progress=None, ms=False, sblock=st.SHAPE_BLOCK, pvq_compact=False,
-                   edges=None, W=None):
+                   edges=None, W=None, fold=False, tns=False):
     """
     Rebuild the amplitude-domain coefficients using only what the stream says. The step comes
     from E and b in the file, and the amplitudes come out of reconstruct_bands, which is the
@@ -74,10 +74,24 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
     repeated per band. The spectra come back still rotated. The caller unmixes
     the pair. With ms clear the return is the coefficient array alone, which is
     what every older caller expects.
+
+    fold is FOLD_FLAG: the dead bands above the crossover are band-folded from the longest
+    contiguous live run below it instead of drawn as noise, at the same fill words. It is read
+    from the header rather than assumed, because an old file with the bit clear must keep
+    decoding to the noise it was written for.
+
+    tns is TNS_FLAG: each frame carries the reflection coefficients of a prediction filter that
+    its mantissas were coded through, read here ahead of the frame and inverted by
+    reconstruct_bands. It is a per-frame field and not a header-sized one, so a file's filter can
+    be switched off frame by frame without the format changing. With the bit clear nothing is read
+    and the reconstruction is what it always was, which is the whole point of flagging it.
     """
     if pvq and not sr:
         raise ValueError("a pulse field needs the sample rate from the header")
     n_coef = n2 // 2
+    # The taps a block of this length carries, derived from n2 and nothing else, so this side
+    # expands exactly the filter the writer formed even when it used fewer taps than that.
+    tns_order = st.tns_order(n2)
     if W is not None:
         nb = len(W)
         width = int(max(W))
@@ -92,6 +106,11 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
     for f in range(nfr):
         if ms:
             masks.append(st.read_ms(r, nb))
+        # Ahead of the frame it was used to code, the same slot the writer puts it in. An off frame
+        # is one bit and nothing else, and its reconstruction is the frame before the filter.
+        kf = None
+        if tns:
+            kf, _tns_bits = st.read_tns(r, tns_order)
         if fill or shape or pvq:
             got = st.read_frame(r, prev_E, prev_b, width, fill=fill, shape=shape, reg=reg,
                                 pvq=pvq, sr=sr or 0, n2=n2, sblock=sblock,
@@ -106,10 +125,12 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
                 words = None
                 pulses = None
             X[f] = _unstack(st.reconstruct_bands(E, b, mant, codes, f, width, shape=words,
-                                                pulses=pulses), edges, W)
+                                                pulses=pulses, fold=fold, widths=W, tns=kf),
+                            edges, W)
         else:
             E, b, mant = st.read_frame(r, prev_E, prev_b, width, W=W)
-            X[f] = _unstack(st.reconstruct_bands(E, b, mant), edges, W)
+            X[f] = _unstack(st.reconstruct_bands(E, b, mant, fold=fold, widths=W, tns=kf),
+                            edges, W)
         prev_E, prev_b = E, b
         if progress is not None:
             progress()
@@ -151,6 +172,8 @@ def main():
     # field below. The edges come from sr and n2, both of which the header already carries, which
     # is what lets the geometry cost one bit instead of a table.
     erb = bool(h["flags"] & st.ERB_FLAG)
+    fold = bool(h["flags"] & st.FOLD_FLAG)
+    tns = bool(h["flags"] & st.TNS_FLAG)
     edges = W = None
     if erb:
         edges, W = r3.stream_edges(n2, h["sr"], h["width"], erb=True)
@@ -175,14 +198,15 @@ def main():
                                  fill=bool(h["flags"] & st.FILL_FLAG),
                                  shape=bool(h["flags"] & st.SHAPE_FLAG), sr=h["sr"],
                                  pvq=pvq, progress=bar.step, ms=ms and i == 0, sblock=sblock,
-                                 pvq_compact=pvq_compact, edges=edges, W=W)
+                                 pvq_compact=pvq_compact, edges=edges, W=W, fold=fold, tns=tns)
             if ms and i == 0:
                 X, mask = got
                 frames.append(X)
             else:
                 frames.append(got)
         if ms:
-            frames[0], frames[1] = st.ms_unrotate(frames[0], frames[1], mask, h["width"])
+            frames[0], frames[1] = st.ms_unrotate(frames[0], frames[1], mask, h["width"],
+                                                   edges=edges, widths=W)
         # amplitude() is X * 4/N, so the inverse is X * N/4. N/4, not N/2: getting this wrong is
         # a silent 6 dB and the round trip is what catches it. The header gain is on top of that,
         # and only when the synthesis itself went past the ceiling.
@@ -206,14 +230,18 @@ def main():
     # read. A stream that lied about this would decode to silence or to noise in the wrong bands.
     print(f"   dead-band fill "
           f"{'on, mask-safe levels' if h['flags'] & st.FILL_FLAG else 'off'}"
-          + (f", signal-shaped noise above {st.SHAPE_F0 / 1e3:.0f} kHz"
-             if h['flags'] & st.SHAPE_FLAG else "")
+          + (f", signal-shaped {'levels' if fold else 'noise'} above "
+             f"{st.SHAPE_F0 / 1e3:.0f} kHz" if h['flags'] & st.SHAPE_FLAG else "")
+          + (", high dead bands folded up from live content"
+             if h['flags'] & st.FOLD_FLAG else "")
           + (", pyramid vectors on every live band"
              if h['flags'] & st.PVQ_FLAG else "")
           + (", pulse counts and gain top bits derived from the depths"
              if pvq_compact else "")
           + (", mid/side on the marked bands"
              if h['flags'] & st.MS_FLAG else "")
+          + (", frames filtered along frequency"
+             if h['flags'] & st.TNS_FLAG else "")
           + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")
              if h['flags'] & st.SHAPE_FLAG else ""))
     if g < 1.0:

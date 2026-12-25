@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import heapq
 import math
 import os
 import sys
@@ -138,17 +139,21 @@ def _mask_bits(ms):
 
 
 def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
-                sblock=st.SHAPE_BLOCK, pvq_compact=False):
+                sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None):
     """Bits write_frame will emit for these frames, plus the mid/side mask.
 
     With pyramids, the gain exponent is the band energy and the shape bits are
     the closed-form count from the depth. The scalar mantissa field is empty
     on those bands. The mask is only present on channel 0, and its size does
     not depend on the plane count.
+
+    tns, when set, is this slice's prediction coefficients. The field is priced with them because
+    it is written with them, and because a rate model that does not charge for a filter it is
+    running is a model that lets the encoder buy a mechanism with bits it never counted.
     """
     nfr, nc = A.shape
     A3 = band_stack(A, WIDTH)
-    bits = band_bits(A, sr, budget, A_db=A_db, thr=thr, pvq=pvq)
+    bits = band_bits(A, sr, budget, A_db=A_db, thr=thr, pvq=pvq, pvq_compact=pvq_compact)
     E = st.band_exponents(A3)
     if pvq:
         l2 = np.sqrt(np.maximum((A3 ** 2).sum(axis=-1), 0.0))
@@ -173,9 +178,14 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
     if shape:
         reg = st.shape_reg(sr, nc * 2, WIDTH, edges=EDGES)
         shapes = st.shape_window(lvl, bits, reg, sblock)
-    return int(st.frame_costs(E, bits, mant, WIDTH, fill_levels=fills,
-                              shape_fields=shapes, pvq_costs=pvq_costs,
-                              pvq_compact=pvq_compact, W=BW).sum()) + _mask_bits(ms)
+    return (int(st.frame_costs(E, bits, mant, WIDTH, fill_levels=fills,
+                               shape_fields=shapes, pvq_costs=pvq_costs,
+                               pvq_compact=pvq_compact, W=BW).sum())
+            + _mask_bits(ms)
+            # The order comes from the coefficient count, the same derivation the writer uses, so a
+            # model that priced a different number of count bits is caught by the drift check
+            # instead of quietly landing the file a couple of bits per frame over target.
+            + (st.tns_field_bits(tns, st.tns_order(2 * nc)) if tns is not None else 0))
 
 
 def _sample_starts(nfr, win=48, nwin=5):
@@ -209,12 +219,15 @@ def _price_runs(nfr):
 
 
 def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
-               progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False):
+               progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None):
     """File bits per frame, priced on the file rather than on a sample of it.
 
     `plane_budget_for` dials against this, so it is the number the whole encode is sized by: a bias
     here is the rate error that gets printed as `set for N kbit/s`. The runs are contiguous because
     the Rice fields have to be read in order, and each run is costed on its own.
+
+    tns is this channel's prediction coefficients, sliced the same way the frames are. It is not
+    free side info and it is priced as though it were not.
     """
     bits = 0
     frames = 0
@@ -224,13 +237,15 @@ def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
         bits += _field_bits(A[s:s + w], sr, budget, A_db[s:s + w], thr[s:s + w],
                             fill, shape, mode, pvq=pvq,
                             ms=None if ms is None else ms[s:s + w], sblock=sblock,
-                            pvq_compact=pvq_compact)
+                            pvq_compact=pvq_compact,
+                            tns=None if tns is None else tns[s:s + w])
         frames += w
     return bits / frames
 
 
 def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, psycho,
-                     ms_all=None, progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False):
+                     ms_all=None, progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False,
+                     tns_all=None):
     """Plane count whose written fields land on target_bpf file bits per frame.
 
     A waterfill plane is one coefficient bit, or one step of band depth when
@@ -252,6 +267,10 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
         ms_all = [None] * len(A_all)
     elif len(ms_all) != len(A_all):
         raise ValueError("mid/side mask list does not match the channel count")
+    if tns_all is None:
+        tns_all = [None] * len(A_all)
+    elif len(tns_all) != len(A_all):
+        raise ValueError("prediction filter list does not match the channel count")
     cache = {}
 
     def bpf(budget):
@@ -260,8 +279,8 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
         if hit is None:
             vals = [_price_bpf(A, Adb, thr, sr, budget, fill, shape, mode, pvq=pvq,
                                ms=ms, progress=progress, sblock=sblock,
-                               pvq_compact=pvq_compact)
-                    for A, (Adb, thr), ms in zip(A_all, prepared, ms_all)]
+                               pvq_compact=pvq_compact, tns=tns)
+                    for A, (Adb, thr), ms, tns in zip(A_all, prepared, ms_all, tns_all)]
             hit = sum(vals) / len(vals)
             cache[budget] = hit
         return hit
@@ -295,21 +314,23 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
     bits = 0
     frames = 0
     model_bits = 0
-    for A, (Adb, thr), ms in zip(A_all, prepared, ms_all):
+    for A, (Adb, thr), ms, tns in zip(A_all, prepared, ms_all, tns_all):
         starts, win = _sample_starts(A.shape[0])
         for s in starts:
             w = min(win, A.shape[0] - s)
             payload, _ = encode_channel(
                 A[s:s + w], sr, chosen, psycho=psycho, fill=fill, mode=mode,
                 shape=shape, build_recon=False, A_db=Adb[s:s + w], thr=thr[s:s + w],
-                pvq=True, ms=None if ms is None else ms[s:s + w], progress=progress,
-                sblock=sblock, pvq_compact=pvq_compact)
+                pvq=True, ms=None if ms is None else ms[s:s + w],
+                progress=None if progress is None else (lambda n=1: progress()),
+                sblock=sblock, pvq_compact=pvq_compact, tns=None if tns is None else tns[s:s + w])
             bits += len(payload) * 8
             frames += w
             model_bits += _field_bits(A[s:s + w], sr, chosen, Adb[s:s + w], thr[s:s + w],
                                       fill, shape, mode, pvq=pvq,
                                       ms=None if ms is None else ms[s:s + w], sblock=sblock,
-                                      pvq_compact=pvq_compact)
+                                      pvq_compact=pvq_compact,
+                                      tns=None if tns is None else tns[s:s + w])
     model = model_bits / frames if frames else 0.0
     got = bits / frames if frames else 0.0
     if model <= 0.0 or got <= 0.0:
@@ -329,22 +350,45 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
 NO_LEVEL_DB = -1.0e9
 
 
-def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
-    """
-    Depth of each band.
+_PVQ_SAT_DEPTH = {}
 
-    Scalar coding ranks coefficient bit-planes and a band pays for its loudest
-    bin. Pyramid coding ranks each band as part of one auditory filter: the
-    price of a step is the band's energy minus half that filter's energy, 6.02
-    dB down per extra bit. With the mask off, that half is left out and the
-    rank is the raw level. Masked bands stay closed.
+
+def _pvq_sat_depth(width):
+    """Last depth that still buys shape pulses, not just another gain bit.
+
+    Compact pyramids derive K from the depth, and K stops at PVQ_K_MAX. Past
+    that point the cost table charges one bit for a finer gain while the shape
+    the ear hears is frozen, so a price model that still promises 6.02 dB per
+    step overvalues it. Capping at the last depth that multiplies K keeps the
+    auction on steps that change the shape as well as the scale.
+    """
+    width = int(width)
+    hit = _PVQ_SAT_DEPTH.get(width)
+    if hit is None:
+        hit = st.MAX_BITS
+        for b in range(1, st.MAX_BITS + 1):
+            if st.pvq_k_for_depth(b, width) >= st.PVQ_K_MAX:
+                hit = b
+                break
+        _PVQ_SAT_DEPTH[width] = hit
+    return hit
+
+
+def _pvq_band_bits(A, sr, budget, psycho, A_db, thr, pvq_compact):
+    """Pyramid depths bought with `budget` bits per frame.
+
+    The scalar waterfill's budget is a count of equal-priced bit-planes. A
+    pyramid depth step is not equal-priced: the compact field costs a few bits
+    in a 6-bin band and fifty-odd in a 64-bin band, and those costs go through
+    a non-linear codebook table. Ranking steps by the same price and stopping
+    when the *actual* model bits reach the frame budget lets a cheap narrow
+    step fill the gap a costly wide step cannot afford. Measured at a
+    rate-matched 1025 b/f on the in-checkout fixtures, this moved EAR from
+    0.242 to 0.213 on `_cat15`, 4.118 to 4.081 on `_soup15` and 5.843 to
+    5.620 on `_cat15hf` (lower is better; all mono, ERB geometry and mask).
     """
     nfr, nc = A.shape
     nb = n_bands(nc, WIDTH)
-    if not pvq:
-        b = r3.allocate(A, sr, budget, psycho=psycho, A_db=A_db, thr=thr, edges=EDGES)
-        b = st.band_padded_max(band_stack(b, WIDTH), BW)
-        return np.clip(b.astype(np.int64), 0, st.MAX_BITS)
     if A_db is None:
         A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
     if thr is None:
@@ -352,28 +396,75 @@ def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
     A3 = band_stack(A, WIDTH)
     sq = (A3.astype(np.float64) ** 2).sum(axis=-1)
     l2 = np.sqrt(np.maximum(sq, 1e-300))
-    # A band with nothing in it has no level, and the guard that keeps log(0) finite is not a
-    # measurement. Read as -300 dBFS it is louder than a mask that is allowed to fall below it, and
-    # then a silent frame - or any frame whose empty bands price under the rest - finds those bands
-    # legal, buys them with planes it has no reason to spend, and hands the placer a band with no
-    # direction to place a pulse in. What that decodes to is not quiet: the placer's forced single
-    # pulse carries the gain of a band whose exponent was never computed, because there was no
-    # energy to compute it from, and on material that starts in silence that is a tone at full
-    # scale. So an empty band is priced below anything that exists, and its power only enters the
-    # price when it is actually power.
     level = np.where(sq > 0.0, 20.0 * np.log10(l2), NO_LEVEL_DB)
     thr_b = st.band_padded_min(band_stack(thr, WIDTH), BW)
     share = None
     if psycho:
-        # Half a bin. The flat grid's centres came from `(j + 0.5) * width`, which is the band's
-        # midpoint and not the mean of the bins inside it, and that difference is worth keeping
-        # out of this call: it is the number `ear_filter_share_db` prices a step with, and a
-        # pyramid stream that moved by a fraction of a dB because of a helper rewrite is not a
-        # finding, it is a regression. So the flat path keeps its own arithmetic.
         hz = ((np.arange(nb) + 0.5) * WIDTH * float(sr) / (2.0 * nc) if EDGES is None
               else st.band_centres(EDGES, sr, 2 * nc))
         share = r3.ear_filter_share_db(np.maximum(level, -280.0), hz)
-    b = r3.waterfill_select(level, thr_b, np.maximum(level, thr_b), budget, share_db=share)
+    W = np.asarray(BW if BW is not None else np.full(nb, int(WIDTH), np.int64), np.int64)
+    tabs = {}
+    sats = {}
+    for w in np.unique(W):
+        w = int(w)
+        tabs[w] = st._model_cost_table(w, st.MAX_BITS, pvq_compact)
+        sats[w] = _pvq_sat_depth(w)
+    out = np.zeros((nfr, nb), np.int64)
+    step = 6.02
+    for f in range(nfr):
+        lv = level[f]
+        tb = thr_b[f]
+        sh = None if share is None else share[f]
+        open_ = (lv > tb) & (sq[f] > 0.0)
+        maxb = np.where(open_, np.ceil((lv - tb) / step - 1e-12).astype(np.int64), 0)
+        maxb = np.clip(maxb, 0, st.MAX_BITS)
+        for j in range(nb):
+            sat = sats[int(W[j])]
+            if maxb[j] > sat:
+                maxb[j] = sat
+        rem = int(budget)
+        heap = []
+
+        def push(j, b):
+            tab = tabs[int(W[j])]
+            val = lv[j] - step * (b - 1)
+            if sh is not None:
+                val -= sh[j]
+            cost = int(tab[b] - tab[b - 1])
+            heapq.heappush(heap, (-float(val), j, b, cost))
+
+        for j in range(nb):
+            if maxb[j] >= 1:
+                push(j, 1)
+        while heap:
+            neg, j, b, cost = heapq.heappop(heap)
+            if cost > rem:
+                continue
+            rem -= cost
+            out[f, j] = b
+            if b < maxb[j]:
+                push(j, b + 1)
+    return out
+
+
+def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False,
+              pvq_compact=False):
+    """
+    Depth of each band.
+
+    Scalar coding ranks coefficient bit-planes and a band pays for its loudest
+    bin. Pyramid coding ranks each band as part of one auditory filter: the
+    price of a step is the band's energy minus half that filter's energy, 6.02
+    dB down per extra bit. With the mask off, that half is left out and the
+    rank is the raw level. Masked bands stay closed. Pyramid budgets are
+    actual shape-field bits, not depth steps, because a band's step cost
+    depends on its width and depth (`_pvq_band_bits`).
+    """
+    if pvq:
+        return _pvq_band_bits(A, sr, budget, psycho, A_db, thr, pvq_compact)
+    b = r3.allocate(A, sr, budget, psycho=psycho, A_db=A_db, thr=thr, edges=EDGES)
+    b = st.band_padded_max(band_stack(b, WIDTH), BW)
     return np.clip(b.astype(np.int64), 0, st.MAX_BITS)
 
 
@@ -385,7 +476,7 @@ def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False):
 MS_QUIET = 0.1
 
 
-def ms_mask(L, R, width=None, quiet=MS_QUIET, group=None):
+def ms_mask(L, R, width=None, quiet=MS_QUIET, group=None, edges=None, widths=None):
     """1 where mid/side leaves a clearly quieter channel than left/right.
 
     Mid is (L+R)/sqrt(2) and side is (L-R)/sqrt(2). The test pools `group`
@@ -393,33 +484,167 @@ def ms_mask(L, R, width=None, quiet=MS_QUIET, group=None):
     rotate, and so do opposite ones. A silent channel stays left/right:
     splitting it would make two half-loud channels. `quiet` is the fraction
     the coded channel has to beat. 1 keeps any win.
+
+    `edges`/`widths` are the ragged ERB geometry. On the flat grid the old
+    reshape is kept so an existing stereo file writes the same mask bits; on a
+    ragged grid energies are summed over each band's own bins and the last group
+    may carry fewer than `group` bands (38 ERB bands -> ten groups, the last two
+    bands wide), which the stream's ceil group count reads back.
     """
-    width = int(WIDTH if width is None else width)
     group = st.MS_GROUP if group is None else int(group)
     if group < 1:
         raise ValueError(f"mid/side group {group} is not a positive count")
-    Ls = np.asarray(L, np.float64).reshape(L.shape[0], -1, width)
-    Rs = np.asarray(R, np.float64).reshape(R.shape[0], -1, width)
-    nfr, nb, _ = Ls.shape
-    if nb % group:
-        raise ValueError(f"{nb} bands is not a multiple of mid/side group {group}")
+    L = np.asarray(L, np.float64)
+    R = np.asarray(R, np.float64)
+    if edges is None and widths is None:
+        width = int(WIDTH if width is None else width)
+        Ls = L.reshape(L.shape[0], -1, width)
+        Rs = R.reshape(R.shape[0], -1, width)
+        nfr, nb, _ = Ls.shape
+        if nb % group:
+            raise ValueError(f"{nb} bands is not a multiple of mid/side group {group}")
+        if group > 1:
+            Ls = Ls.reshape(nfr, nb // group, group * width)
+            Rs = Rs.reshape(nfr, nb // group, group * width)
+        el = (Ls * Ls).sum(axis=-1)
+        er = (Rs * Rs).sum(axis=-1)
+        em = ((Ls + Rs) * (Ls + Rs)).sum(axis=-1) * 0.5
+        es = ((Ls - Rs) * (Ls - Rs)).sum(axis=-1) * 0.5
+        coarse = (np.minimum(em, es) < float(quiet) * np.minimum(el, er)).astype(np.uint8)
+        if group == 1:
+            return coarse
+        return np.repeat(coarse, group, axis=1)
+    if widths is None:
+        w = np.diff(np.asarray(edges, np.int64))
+    else:
+        w = np.asarray(widths, np.int64).reshape(-1)
+    nfr, nc = L.shape
+    if int(w.sum()) != int(nc):
+        raise ValueError(f"band widths sum to {int(w.sum())}, expected {int(nc)} coefficients")
+    edges = np.concatenate([[0], np.cumsum(w, dtype=np.int64)])
+    el_b = np.add.reduceat(L * L, edges[:-1], axis=1)
+    er_b = np.add.reduceat(R * R, edges[:-1], axis=1)
+    em_b = np.add.reduceat((L + R) * (L + R), edges[:-1], axis=1) * 0.5
+    es_b = np.add.reduceat((L - R) * (L - R), edges[:-1], axis=1) * 0.5
+    nb = int(w.size)
     if group > 1:
-        Ls = Ls.reshape(nfr, nb // group, group * width)
-        Rs = Rs.reshape(nfr, nb // group, group * width)
-    el = (Ls * Ls).sum(axis=-1)
-    er = (Rs * Rs).sum(axis=-1)
-    em = ((Ls + Rs) * (Ls + Rs)).sum(axis=-1) * 0.5
-    es = ((Ls - Rs) * (Ls - Rs)).sum(axis=-1) * 0.5
+        ng = (nb + group - 1) // group
+        pad = ng * group - nb
+        if pad:
+            z = np.zeros((nfr, pad), np.float64)
+            el_b = np.concatenate([el_b, z], axis=1)
+            er_b = np.concatenate([er_b, z], axis=1)
+            em_b = np.concatenate([em_b, z], axis=1)
+            es_b = np.concatenate([es_b, z], axis=1)
+        el = el_b.reshape(nfr, ng, group).sum(axis=2)
+        er = er_b.reshape(nfr, ng, group).sum(axis=2)
+        em = em_b.reshape(nfr, ng, group).sum(axis=2)
+        es = es_b.reshape(nfr, ng, group).sum(axis=2)
+    else:
+        el, er, em, es = el_b, er_b, em_b, es_b
     coarse = (np.minimum(em, es) < float(quiet) * np.minimum(el, er)).astype(np.uint8)
     if group == 1:
         return coarse
-    return np.repeat(coarse, group, axis=1)
+    return np.repeat(coarse, group, axis=1)[:, :nb]
+
+
+# ------------------------------------------------------- prediction filter (header bit 11)
+# This is the whole encoder-side decision about the frequency-axis prediction filter: what to fit,
+# which frames may pay for it, and what threshold a frame that takes it has to be coded against.
+# It lives in one place because the alternative is what happened the first time round - the ceiling
+# lived in `encode_channel`, the fit lived in a probe, the threshold shift lived in a third file,
+# and one of those three was reading a threshold that had already been shifted for the response.
+#
+# The rule the frame gate implements is the mask's own claim, read back at the response: the
+# decoder puts this frame's quantisation error through 1/A, so an error of N dB arrives as
+# N - response dB of audio. Where response is negative that is an amplification, and the amplification
+# is only free where the mask was already hiding something at least that deep. Where there is nothing
+# to hide, the filter is not shaping noise, it is raising the noise floor, and no amount of rate
+# search makes that cheaper.
+
+
+def tns_affordable(A_db, thr, k, n_coef, margin=None, mode="band"):
+    """Which frames this file's filter is safe to run, given this frame's own mask.
+
+    The claim being read is a *protection*, not a depth: at bin k the mask sits `thr[k] - A_db[k]`
+    decibels above that bin's own level, so where that number is positive something else is hiding
+    the bin and any noise that arrives there is covered. Where it is negative the bin is masking
+    itself and the codec is keeping it under the mask by spending bits, and a lift there is not
+    free. `margin` is what is allowed for nothing, in dB: the fit is only accurate to a few dB, and
+    a rule that measures a 1 dB lift as dangerous buys no safety, it only removes work.
+
+    `mode` is which aggregation the claim is read through: `band` asks it once per band, of that
+    band's biggest lift and its least protected bin; `bin` asks it bin by bin; `flat` ignores the
+    mask and reads the boost ceiling, which is what a file with no psycho mask (`--blind`) falls
+    back to. `band` and `bin` are the same arithmetic seen through two different lenses, and they
+    differ on the frames where a band contains both a masked valley and a loud bin that is not.
+    """
+    if mode == "flat" or thr is None:
+        # Rejected, not accepted: every branch of this says "this frame cannot pay", and a rule that
+        # answered the other question would switch the feature on exactly where it is dangerous.
+        return st.tns_boost_db(k, n_coef) > (r3.TNS_MAX_BOOST_DB if margin is None else margin)
+    margin = r3.TNS_BAND_MARGIN_DB if margin is None else float(margin)
+    lift = np.maximum(-st.tns_response_db(k, n_coef), 0.0)
+    protected = np.asarray(thr, np.float64) - np.asarray(A_db, np.float64)
+    L3 = band_stack(lift, WIDTH)
+    P3 = band_stack(protected, WIDTH)
+    if mode == "band":
+        need = st.band_padded_max(L3, BW)
+        have = np.maximum(st.band_padded_min(P3, BW), 0.0)
+        return np.any(need > have + margin, axis=1)
+    if mode == "bin":
+        keep = np.ones(L3.shape, bool)
+        if BW is not None:
+            col = np.arange(L3.shape[-1])
+            keep = col < np.asarray(BW, np.int64)[None, :]
+        return np.any(keep & (L3 > np.maximum(P3, 0.0) + margin), axis=(1, 2))
+    raise ValueError(f"unknown prediction-filter gate {mode!r}")
+
+
+def tns_prepare(A, A_db, thr, sr, order=None, mode=None, smooth=None, taper=None,
+                gain_db=None, margin=None, gate=None):
+    """Fit this channel's filter, drop the frames that cannot pay for it, and shift its threshold.
+
+    Returns `(k, thr_coded, hot)`: the per-frame quantised coefficients the writer will emit, the
+    threshold the allocation should rank this channel's bins against (None when there is no mask to
+    shift), and which frames were switched off. An all-zero row is the same statement to both sides
+    as no filter at all, so an off frame costs one bit and buys back the frame it had before.
+
+    The gate runs *before* the shift is folded in, on the mask the audio really has. That order is
+    not a detail: a gate that reads the shifted threshold is comparing a lifted noise floor against
+    a threshold that already accounts for the lift, which is the same statement twice and comes out
+    as a rule that never rejects anything.
+    """
+    order = r3.TNS_ORDER if order is None else int(order)
+    mode = r3.TNS_MODE if mode is None else mode
+    smooth = r3.TNS_SMOOTH if smooth is None else int(smooth)
+    taper = r3.TNS_TAPER if taper is None else taper
+    gain_db = r3.TNS_PRED_GAIN_DB if gain_db is None else float(gain_db)
+    k, _gain = r3.tns_analysis(A, order, mode=mode, taper=taper, min_gain_db=gain_db,
+                               smooth=smooth)
+    k, _cnt = st.tns_quantise(k, order=order)
+    n_coef = A.shape[1]
+    hot = tns_affordable(A_db, thr, k, n_coef, margin=margin,
+                         mode="flat" if thr is None else (gate or "band"))
+    if np.any(hot):
+        k = k.copy()
+        k[hot] = 0.0
+    thr_coded = None if thr is None else np.asarray(thr, np.float64) + st.tns_response_db(k, n_coef)
+    return k, thr_coded, hot
+
+
+def tns_field_bits_all(tns_all, order):
+    """What `--tns` costs in the file: the coefficient fields, over every frame of every channel.
+    It is priced here, and not after the fact, because side info that is not counted is side info
+    that gets called free, which is the one thing the budget model is not allowed to do."""
+    return sum(st.tns_field_bits(k, order) for k in tns_all if k is not None)
 
 
 def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe",
                    shape=False, build_recon=True, A_db=None, thr=None,
                    pvq=False, pvq_cap=0, progress=None, ms=None, sblock=st.SHAPE_BLOCK,
-                   pvq_compact=False, pvq_refine=False):
+                   pvq_compact=False, pvq_refine=False, fold=False, plan=None,
+                   tns=None):
     """
     Returns (payload, recon), where recon is built by the shared reconstruct_bands - the same
     code the decoder will run - so the encoder's quality number is the decoder's, not the
@@ -445,23 +670,42 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     depth. The decoder never sees the cap.
 
     pvq_compact writes the pyramid field without the pulse count and without the gain's fixed top
-    bit (st.PVQ_COMPACT_FLAG). It changes what is transmitted and not what is decided: at the same
-    plane count the reconstructed samples are the same samples, in fewer bits. It cannot be used
-    with pvq_cap, because a cap is a second input to the count and the whole field rests on both
+    bit (st.PVQ_COMPACT_FLAG). It changes both what is transmitted and what is decided: the depth
+    auction prices the actual compact field, so at a fixed byte budget it can buy a deeper shape
+    than the old field affords. At the same depth map the reconstructed samples are the same
+    samples, in fewer bits. It cannot be used with pvq_cap, because a cap is a second input to the
+    count and the whole field rests on both
     sides deriving that count from what the file already says. That is said out loud rather than
     quietly ignored: a stream whose band counts are only knowable to the machine that wrote them is
     not a stream.
+
+    tns, when set, is the per-frame quantised reflection coefficients this file's prediction
+    filter was fitted to: (nfr, order), with an all-zero row meaning the frame was not filtered.
+    The frame writes them and the reconstruction runs their inverse, so the same call that sizes
+    the payload also says what the decoder will hear. The prediction itself is the caller's - see
+    `tns_prepare` - because the levels and the threshold the allocation ranks are decided from,
+    and those belong to the audio, not to the residual.
 
     build_recon is what the quality number is for. The payload does not need the samples, so a
     rate search that is still moving the budget skips them and builds them once, on the budget
     it keeps. A_db and thr, when the caller already computed them, are the allocation's own
     numbers: the fill ceiling is that threshold, and a second mask would be the same work again.
 
-    progress, when set, is called once per frame after that frame is written. The CLI uses it
-    for the status line. Callers that do not care pass nothing and get no extra work.
+    progress, when set, is called once per planning chunk and once per frame after that frame is
+    written. The CLI uses it for the status line. Callers that do not care pass nothing and get no
+    extra work.
+
+    plan, when set, is called as `plan(label, steps)` at the start of each planning stage. `steps`
+    is how many progress units that stage advances, so the CLI can put the work in the bar total
+    instead of leaving the bar frozen while every frame of the channel is prepared.
 
     ms is the per-band mask for this channel, or None. Only channel 0 carries it, ahead of
     each frame. None leaves the payload identical to a file with the flag clear.
+
+    fold replaces the dead-band noise floor in the reconstruction with band folding
+    (FOLD_FLAG): the same fill words, the same payload bytes, but the decoder builds the high
+    bands from the longest live run below the crossover instead of white noise. Passed to the
+    shared reconstruct_bands so the encoder's ES is the sound the decoder will produce.
     """
     nfr, nc = A.shape
     nb = n_bands(nc, WIDTH)
@@ -483,12 +727,43 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     # `run_cap` below, and pyramids. What the filler then costs in audibility is measured, not
     # assumed, by fill_audit.py against rsc3_ear.py.
     run_cap = fill and mode == "safe"
+    if tns is not None:
+        # The filter's own order is the array's row length, so there is nothing for the caller to
+        # restate and nothing for it to get wrong.
+        tns = np.atleast_2d(np.asarray(tns, np.float64))
+        if tns.shape[0] == 1 and nfr != 1:
+            tns = np.repeat(tns, nfr, axis=0)
+        if tns.shape[0] != nfr:
+            raise ValueError(f"prediction filter is {tns.shape[0]} rows, expected {nfr}")
+        A_audio = A
+        # The frame is filtered with what it was told to carry, and nothing here second-guesses it.
+        # Whether the inverse filter is affordable is decided by `tns_frame`, which is the only path
+        # that has the mask, the fit and the threshold shift in one place. An encoder that gates here
+        # would be reading a threshold that has already been shifted for the response, and that is
+        # how a gate ends up comparing the wrong two numbers to each other.
+        A = st.tns_predict(A, tns)
+        # The threshold that belongs with a filtered frame is thr_audio + response, and it is the
+        # caller's to pass, not this function's to add. Both halves of the claim are the same
+        # arithmetic: the inverse filter puts this bin's error across its neighbours' audio, so a
+        # mask that hid audio at T dB hides the residual at T + response dB. But adding it here
+        # means a caller that already shifted it pays twice, and a caller that wants to measure the
+        # shift cannot opt out of it, which is how an arm gets a wrong answer and keeps it. So the
+        # shift lives with whoever decides to filter, and what arrives here is what gets used.
+        # A_db now describes the residual, because that is what is being quantised. An A_db the
+        # caller computed from the audio is the wrong picture of the coded frame, so the level the
+        # allocator reads is recomputed here rather than trusted.
+        A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
     if A_db is None and thr is not None:
         A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
+    if plan is not None:
+        plan("alloc", 1)
     bits = band_bits(A, sr, budget, psycho, A_db=A_db,
                      thr=thr if (pvq or run_cap or thr is not None) else None,
-                     pvq=pvq)
+                     pvq=pvq, pvq_compact=pvq_compact)
+    if progress is not None:
+        progress()
     A3 = band_stack(A, WIDTH)
+    A3_lvl = band_stack(A if tns is None else A_audio, WIDTH)
     E_all = st.band_exponents(A3)
     if pvq:
         # A pyramid band writes no mantissas. Placing every live band of the
@@ -496,20 +771,57 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         # One band at a time was a fresh NumPy call per band, which is where a
         # loud file spent the encode.
         M_all = np.zeros(A3.shape, np.int64)
+        ff, jj = np.nonzero(bits > 0)
+        if plan is not None:
+            # One unit per frame of writing, so planning and writing share the bar in roughly
+            # the proportion of time they take on a long file.
+            plan("pvq", nfr)
+        if progress is None:
+            pvq_progress = None
+        elif plan is None or not ff.size:
+            def pvq_progress(rows):
+                progress()
+        else:
+            state = [0, 0]
+
+            def pvq_progress(rows, total=ff.size, frames=nfr, state=state, cb=progress):
+                state[0] += int(rows)
+                units = (state[0] * frames) // total
+                delta = units - state[1]
+                if delta:
+                    state[1] = units
+                    cb(delta)
         recs_all, pulses_all, E_all = st.plan_pvq_frames(
-            A3, E_all, bits, k_cap=pvq_cap, synth=build_recon, W=BW, refine=pvq_refine)
+            A3, E_all, bits, k_cap=pvq_cap, synth=build_recon, W=BW, refine=pvq_refine,
+            progress=pvq_progress)
+        if plan is not None and not ff.size and progress is not None:
+            progress(nfr)
     else:
         M_all = st.quantise_bands(A3, E_all, bits)
         recs_all = None
         pulses_all = None
-    lvl = st.band_fill_level(A3, W=BW) if (fill or shape) else None
+    fill_steps = int(bool(fill or shape)) + int(bool(shape)) + int(bool(fill))
+    if plan is not None and fill_steps:
+        plan("fill", fill_steps)
+    # The level words come from the audio, not the residual, and that is what keeps them meaning
+    # what they meant before a filter existed: a band's word is that band's own energy, which is
+    # what the ear is told, and what the floor drawn onto the filtered frame has to land under.
+    lvl = st.band_fill_level(A3_lvl, W=BW) if (fill or shape) else None
+    if (fill or shape) and progress is not None:
+        progress()
     caps = lvl if fill else None
     reg = st.shape_reg(sr, 2 * nc, WIDTH, edges=EDGES) if shape else None
     shapes = st.shape_window(lvl, bits, reg, sblock) if shape else None
+    if shape and progress is not None:
+        progress()
     # The fill words are a pure function of this frame's dead runs and its own ceilings, so
     # they can be computed for every frame before the loop instead of inside it. Nothing here
     # decides anything: it is the same level and slope the per-frame call would have returned.
     words_all = st.run_fill_words_all(caps, bits, mode) if fill else None
+    if fill and progress is not None:
+        progress()
+    if plan is not None:
+        plan("", 0)
     recon = np.zeros((nfr, nc)) if build_recon else None
     w = st.Writer()
     prev_E = np.zeros(nb, np.int64)
@@ -534,11 +846,14 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
             sw = st.shape_expand(sf, b, reg, sblock) if shape else None
             recon[f] = band_unstack(
                 st.reconstruct_bands(E, b, mant, words, f, pad_width(WIDTH), shape=sw,
-                                     pulses=pulses), WIDTH)
+                                     pulses=pulses, fold=fold, widths=BW,
+                                     tns=None if tns is None else tns[f]), WIDTH)
 
         # Channel 0 only, ahead of the frame, so channel 1 keeps the old grammar.
         # The bits sit in the depth bucket: the drift check sums the buckets.
         spent = st.write_ms(w, ms[f]) if ms is not None else 0
+        if tns is not None:
+            spent += st.write_tns(w, tns[f], st.tns_order(2 * nc))
         E, field = st.write_frame(w, E, b, mant, prev_E, prev_b, WIDTH,
                                   fill=words, shape=sf, pvq=recs, pvq_compact=pvq_compact,
                                   W=BW)
@@ -585,7 +900,10 @@ def main():
                     help="fill dead bands with level-coded noise (default, and the default rate "
                          "the header says)")
     ap.add_argument("--no-fill", dest="fill", action="store_false",
-                    help="leave dead bands silent: the previous bit map, byte for byte")
+                    help="do not draw the dead-band noise floor. Fold is on by default, so the "
+                         "level field is still carried for the fold's amplitude correction and "
+                         "nothing is drawn as noise; pair with --no-fold for the previous silent "
+                         "bit map, byte for byte")
     ap.add_argument("--fill-mode", choices=("safe", "mean"), default="safe",
                     help="safe (default) levels each run as loud as ITS OWN MASK allows, so "
                          "nothing measured is above the audibility floor; mean levels the run "
@@ -602,8 +920,27 @@ def main():
                             "Side info, not mantissa bits")
     shape.add_argument("--no-fill-shape", dest="fill_shape", action="store_false",
                        help="leave the dead bands in the shape region to the flat run word, which "
-                            "is what every file wrote before this field existed")
+                            "is what every file wrote before this field existed. Ignored while "
+                            "--fold is on, where the shape field carries the per-band levels the "
+                            "fold scales to (no noise is drawn)")
     ap.set_defaults(fill_shape=None)
+    fold = ap.add_mutually_exclusive_group()
+    fold.add_argument("--fold", dest="fold", action="store_true",
+                      help="replace the dead-band noise floor with band folding: the high bands "
+                           "above the crossover take the whitened spectral texture of the longest "
+                           "contiguous live run below it, mirrored up with deterministic per-bin "
+                           "phase and a continuous gain envelope from the fill level words. It "
+                           "changes what the decoder reconstructs without changing the payload "
+                           "bytes - same grammar, same fields, same rate - so the file says so with "
+                           "FOLD_FLAG. On by default, independent of fill: with --no-fill the level "
+                           "field stays for the amplitude correction while no noise is drawn, and "
+                           "the per-band shape field stays on as the fold's level field even if "
+                           "--no-fill-shape is passed")
+    fold.add_argument("--no-fold", dest="fold", action="store_false",
+                      help="draw the dead bands as white noise at their level words, which is what "
+                           "every file before FOLD_FLAG decoded to. With --no-fill too, the old "
+                           "silent bit map byte for byte")
+    ap.set_defaults(fold=None)
     ap.add_argument("--band-width", dest="band_width",
                     default="auto",
                     help="bins per scalefactor band. auto (default) is 32, or 64 when the frame "
@@ -614,13 +951,16 @@ def main():
     ap.add_argument("--erb-mask", dest="erb_mask", action="store_true",
                     help="run the masking model in the ERB band domain instead of the bin domain: "
                          "band excitation on a one-ERB grid, asymmetric Glasberg-Moore skirts, and a "
-                         "tonality offset from spectral flatness. There is no absolute threshold "
-                         "under it - a band is closed because a louder band is near it and not "
-                         "because of a loudness scale. The allocator is untouched, since it already "
-                         "prices a bit as level minus threshold, so the model spends by "
-                         "signal-to-masker ratio through the fields it already writes. Encoder only, "
-                         "like --temporal-mask: the decision lands in b, which is already in the "
-                         "file, so no header bit and no old file moves. Combine with either geometry")
+                         "tonality offset from spectral flatness, blended with the bin mask shifted "
+                         "by MASK_HYBRID_BIN_DB (+6 dB): the higher threshold of the two, so flat "
+                         "noise keeps the band model and tonal peaks keep the bin model's local "
+                         "maskers. There is no absolute threshold under it - a band is closed "
+                         "because a louder masker is near it and not because of a loudness scale. "
+                         "The allocator is untouched, since it already prices a bit as level minus "
+                         "threshold, so the model spends by signal-to-masker ratio through the "
+                         "fields it already writes. Encoder only, like --temporal-mask: the decision "
+                         "lands in b, which is already in the file, so no header bit and no old file "
+                         "moves. Combine with either geometry")
     ap.add_argument("--price-ref", dest="price_ref", type=float, default=None, metavar="SHARE",
                     help="price each band against its own long-term level instead of against "
                          "absolute dBFS, taking SHARE of that tilt off the rank. The top octaves "
@@ -645,8 +985,9 @@ def main():
                          "the shipping grid at the same rate, and it costs nothing in the file "
                          "beyond the header bit - the decoder recomputes every edge from sr and n2. "
                          "It combines with --pvq, where each band buys its codebook in its own bin "
-                         "count, but not with an explicit --band-width or mid/side, which price a "
-                         "band as a fixed number of bins")
+                         "count, and with mid/side, where the mask pools each band's own bins and "
+                         "the final group may be short. Not with an explicit --band-width, which is "
+                         "what the grid replaces")
     ap.add_argument("--pvq", action="store_true",
                     help="each live band is one energy and a pyramid shape over all of "
                          "its bins. Dead bands stay fill or silence. Off unless asked")
@@ -686,6 +1027,33 @@ def main():
                          "way (12 kbit/s: 5.03 at four bands, 5.32 at one; 24 kbit/s: 3.30 "
                          "and 3.54). The width goes in the header, so a decoder never has to "
                          "agree with anything the encoder decided")
+    ap.add_argument("--tns", dest="tns", action="store_true",
+                    help="run a linear prediction of this frame's spectrum along frequency and "
+                         "code the residual, sending the filter's reflection coefficients as side "
+                         "info ahead of each frame. What it buys is not more accuracy but a "
+                         "different shape: the decoder's inverse filter moves the quantisation "
+                         "error along the block, and the threshold that frame is coded against "
+                         "comes with the response added to it, so the noise lands where the mask "
+                         "was already hiding. Off unless asked, because it changes samples: a "
+                         "file written with it is not a file written without it. The coefficients "
+                         "are quantised before both sides run them, and a frame whose lift exceeds "
+                         "what its own mask can absorb is switched off for one bit and gets back "
+                         "the frame it had before. How much lift a frame needs before that happens "
+                         "is r3.TNS_BAND_MARGIN_DB, and taps come from n2 (min(st.tns_order, "
+                         "--tns-order)), and the side info is charged inside the budget like every "
+                         "other field")
+    ap.add_argument("--tns-order", dest="tns_order", type=int, default=None, metavar="TAPS",
+                    help="taps per frame for --tns, capped by what a block of this length carries. "
+                         "Default is r3.TNS_ORDER, which is two, and it is two because that is what "
+                         "measured better than eight on every fixture tried while costing a third of "
+                         "the side info: past two, the taps mostly describe the transform's own "
+                         "reconstruction ripple, which the decoder reproduces whether or not it is "
+                         "named")
+    ap.add_argument("--tns-gate", dest="tns_gate", choices=("band", "bin"), default="band",
+                    help="how --tns decides a frame cannot pay for its own filter. band (default) "
+                         "reads each band's deepest masking against that band's biggest lift; bin "
+                         "reads lift against masking at the same bin, so a band masked anywhere can "
+                         "pay for a lift anywhere in it")
     stereo = ap.add_mutually_exclusive_group()
     stereo.add_argument("--ms", dest="ms", action="store_true",
                         help="code a stereo band as mid/side when the quieter of mid and "
@@ -697,8 +1065,25 @@ def main():
                         help="code left and right independently, the previous stereo bitstream")
     ap.set_defaults(ms=None)
     args = ap.parse_args()
-    if args.fill_shape is None:
-        args.fill_shape = args.fill
+    # Fold is the production reconstruction by default, independent of the noise-floor flag. Tying
+    # it to `fill` is what made --no-fill silently turn folding off and leave the file low-bandwidth.
+    if args.fold is None:
+        args.fold = True
+    # Fold needs the per-band level words for its amplitude correction even when the noise floor
+    # is off, so fold keeps the level field in the stream and draws no noise; --no-fill --no-fold
+    # stays the old silence, bit map byte for byte.
+    fill_fields = args.fill or args.fold
+    if args.fill_shape is False and args.fold:
+        # Fold needs per-band target levels to scale each mirrored band. With the shape field off
+        # the only level left is one safe run word, pinned by the quietest band in the run (often
+        # the silent top band), which folds the dead high bands to silence. Keep the shape field
+        # for fold as the level field, the same way --no-fill keeps the fill level field; in fold
+        # mode it drives amplitudes and draws no noise.
+        print("   --no-fill-shape ignored while --fold is on: the shape field is the per-band "
+              "level field the fold scales to, and no noise is drawn", flush=True)
+        args.fill_shape = True
+    elif args.fill_shape is None:
+        args.fill_shape = fill_fields
     if args.pvq_compact is None:
         args.pvq_compact = args.pvq
     elif args.pvq_compact and not args.pvq:
@@ -768,9 +1153,16 @@ def main():
           + (f"ERB-rate bands x{nbands}  " if args.erb_bands
              else f"{WIDTH}-bin bands  {N2 // 2 // WIDTH} bands  "), flush=True)
 
-    # One pass. The bar covers the frames plus one step per channel for the error score.
+    # One pass. The bar covers frame writing plus one step per channel for the error score, and
+    # each channel's planning stage: one step for alloc, one unit per frame spread across the PVQ
+    # chunks (so it moves while every band is being planned), and one step per fill/shape pass.
+    # Planning is registered before the bar starts so the percent never has to step backwards
+    # when the second channel begins its planning.
+    fill_steps = (int(bool(fill_fields or args.fill_shape)) + int(bool(args.fill_shape))
+                  + int(bool(fill_fields)))
+    plan_per_ch = 1 + (nfr if args.pvq else 0) + fill_steps
     n_pass = nfr * nch
-    bar = prog.Bar(n_pass + nch, "transform")
+    bar = prog.Bar(n_pass + nch + nch * plan_per_ch, "transform")
     phase = ["encode"]
 
     psycho = not args.blind
@@ -805,14 +1197,10 @@ def main():
     if args.ms and nch != 2:
         print("   mid/side needs two channels; leaving them independent", flush=True)
         args.ms = False
-    if args.erb_bands and args.ms:
-        # Mid/side rotates groups of bands by reshaping the coefficient row, which is the one
-        # operation a ragged grid does not have. Nothing about the ERB result was measured with it
-        # on, so this is a limitation of the geometry and it says so instead of guessing.
-        print("   mid/side is off under --erb-bands: the mask rotates bands by a fixed reshape. "
-              "The two channels are coded independently", flush=True)
-        args.ms = False
-    A_all = [r3.amplitude(r3.analyse(x[:, c], N2)[0], N2) for c in range(nch)]
+    A_all = []
+    for c in range(nch):
+        A_all.append(r3.amplitude(r3.analyse(x[:, c], N2)[0], N2))
+        bar.pump()
     # Rotate before the mask and the rate solve. Waterfill, fill, shape, and
     # the pyramid then see the channels the file actually stores. An all-clear
     # mask leaves the spectra alone and the flag clear, so that file stays the
@@ -822,9 +1210,10 @@ def main():
     if args.ms:
         if A_all[0].shape != A_all[1].shape:
             raise ValueError("the two channels do not share a spectrum shape")
-        ms_rows = ms_mask(A_all[0], A_all[1])
+        ms_rows = ms_mask(A_all[0], A_all[1], WIDTH, edges=EDGES, widths=BW)
         if np.any(ms_rows):
-            A_all[0], A_all[1] = st.ms_rotate(A_all[0], A_all[1], ms_rows, WIDTH)
+            A_all[0], A_all[1] = st.ms_rotate(A_all[0], A_all[1], ms_rows, WIDTH,
+                                               edges=EDGES, widths=BW)
             ms_all[0] = ms_rows
         else:
             ms_rows = None
@@ -835,32 +1224,83 @@ def main():
     for A in A_all:
         Adb = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
         prepared.append((Adb, r3.threshold_dbfs(Adb, sr, A.shape[1], psycho=psycho)))
+        bar.pump()
+    # The prediction filter, if asked for. It is decided once, on the mask the audio really has,
+    # and then read unchanged by the rate solve and by the encode, so a file's decision about its
+    # own filter cannot move as the plane count moves. The threshold that channel is coded against
+    # is replaced here rather than in the encoder, because the response is the encoder's business
+    # and the encoder is a function that may be called by anything.
+    tns_all = [None] * nch
+    tns_info = None
+    tns_on = False
+    if args.tns:
+        order = min(st.tns_order(N2), r3.TNS_ORDER if args.tns_order is None
+                    else int(args.tns_order))
+        if order < 1:
+            raise SystemExit("--tns-order has to be at least 1")
+        bar.set_label("prediction filter")
+        # The shifted thresholds go into `prepared` and are read by both the rate solve and the
+        # encode, so they have to come back out again if the feature turns itself off. A threshold
+        # that has been shifted for a response that is never written is a mask nobody asked for.
+        prepared0 = list(prepared)
+        for ci, (A, (Adb, th)) in enumerate(zip(A_all, prepared)):
+            k, th_on, _hot = tns_prepare(A, Adb, th, sr, order=order, gate=args.tns_gate)
+            tns_all[ci] = k
+            if th_on is not None:
+                prepared[ci] = (Adb, th_on)
+            bar.pump()
+        enabled = np.concatenate([st.tns_enabled(k) for k in tns_all])
+        if not np.any(enabled):
+            print("   prediction filter left off: not one frame could pay for its own filter",
+                  flush=True)
+            tns_all = [None] * nch
+            prepared[:] = prepared0
+        else:
+            tns_on = True
+            tns_info = (order, float(100.0 * enabled.mean()))
+            # The field is written with the tap count the frame's coefficient count can carry, not
+            # with the fit's tap count, so that is the number this has to price. A fit of two taps in
+            # a block that derives eight still spends the wider count field, and reporting the
+            # narrower one would make the side info look cheaper here than the drift check says it
+            # is. (The drift check is the authority; this line is its receipt.)
+            field_order = st.tns_order(N2)
+            print(f"   frequency-axis prediction: {order} taps, "
+                  f"{tns_info[1]:.0f}% of frames filtered, "
+                  f"{tns_field_bits_all(tns_all, field_order) / (nfr * nch):.1f} b/f of side info "
+                  f"(charged inside the budget)", flush=True)
     # Hop is N2/2. --bitrate is file bits per second, and the plane count is whatever
     # makes the written fields add up to that. --budget skips the conversion.
     frate = sr / (N2 // 2)
     if args.budget is None:
         bar.set_label("rate")
         target_bpf = args.bitrate * 1000.0 / frate
-        chosen = plane_budget_for(A_all, prepared, sr, target_bpf, args.fill,
+        chosen = plane_budget_for(A_all, prepared, sr, target_bpf, fill_fields,
                                   args.fill_shape, args.fill_mode, args.pvq, psycho,
                                   ms_all=ms_all, progress=bar.pump, sblock=sblock,
-                                  pvq_compact=args.pvq_compact)
+                                  pvq_compact=args.pvq_compact, tns_all=tns_all)
     else:
         chosen = args.budget
 
     def run(budget):
         payloads, recons, costs = [], [], []
         for ci, (A, (Adb, th)) in enumerate(zip(A_all, prepared)):
+            prefix = (f"{phase[0]}  ch {ci + 1}/{nch}" if nch > 1 else phase[0])
+
+            def plan(label, steps=0, prefix=prefix):
+                bar.set_label(f"{prefix}  {label}" if label else prefix)
+
             if nch > 1:
-                bar.set_label(f"{phase[0]}  ch {ci + 1}/{nch}")
+                bar.set_label(prefix)
             p, rc, cost = encode_channel(A, sr, budget, psycho=psycho,
-                                         want_cost=True, fill=args.fill,
+                                         want_cost=True, fill=fill_fields,
                                          mode=args.fill_mode, shape=args.fill_shape,
                                          A_db=Adb, thr=th,
                                          pvq=args.pvq, pvq_cap=args.pvq_cap,
-                                         progress=bar.step, ms=ms_all[ci], sblock=sblock,
+                                         progress=bar.step, plan=plan, ms=ms_all[ci],
+                                         sblock=sblock,
                                          pvq_compact=args.pvq_compact,
-                                         pvq_refine=args.pvq_refine)
+                                         pvq_refine=args.pvq_refine, fold=args.fold,
+                                         tns=tns_all[ci])
             payloads.append(p)
             recons.append(rc)
             costs.append(cost)
@@ -873,7 +1313,8 @@ def main():
         bar.set_label(phase[0])
         payloads, recons, kbps, cost, drift = run(chosen)
         if ms_rows is not None:
-            recons[0], recons[1] = st.ms_unrotate(recons[0], recons[1], ms_rows, WIDTH)
+            recons[0], recons[1] = st.ms_unrotate(recons[0], recons[1], ms_rows, WIDTH,
+                                                   edges=EDGES, widths=BW)
 
         # quality of the decoded file, measured on the reconstruction the decoder will produce.
         # The playback gain is applied later, at the samples, and is kept out of this number:
@@ -905,11 +1346,15 @@ def main():
     coef_bits = cost[2] + cost[5]
     print(f"   side info is {(cost.sum() - coef_bits) / max(cost.sum(), 1) * 100:.0f}%"
           f" of the file   dead-band fill "
-          f"{'on' if args.fill else 'OFF, silence where the source had something'}"
-          + (f", signal-shaped noise above {st.SHAPE_F0 / 1e3:.0f} kHz" if args.fill_shape else "")
+          f"{'on' if args.fill else ('levels for folding, no noise drawn' if args.fold else 'OFF, silence where the source had something')}"
+          + (f", signal-shaped {'levels' if args.fold else 'noise'} above "
+             f"{st.SHAPE_F0 / 1e3:.0f} kHz" if args.fill_shape else "")
+          + (", high dead bands folded up from live content" if args.fold else "")
           + (", pyramid vectors on every live band" if args.pvq else "")
           + (", counts and gain top bits derived, not sent" if args.pvq_compact else "")
           + (", mid/side where that split is quieter" if ms_rows is not None else "")
+          + (f", frequency-axis prediction on {tns_info[1]:.0f}% of frames"
+             if tns_info else "")
           + (f", mask lifted {args.temporal:.0f} dB into an attack" if args.temporal else "")
           + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")
              if args.fill_shape else ""))
@@ -925,12 +1370,14 @@ def main():
         print(f"   mid/side on {100.0 * float(np.mean(ms_rows)):.0f}% of bands"
               f"   mask {_mask_bits(ms_rows) / nfr:.1f} b/f")
     h = st.pack_header(sr, nch, N2, WIDTH, n_samp, chosen, [len(p) for p in payloads],
-                       flags=(st.FILL_FLAG if args.fill else 0)
+                       flags=(st.FILL_FLAG if fill_fields else 0)
                              | (st.SHAPE_FLAG if args.fill_shape else 0)
+                             | (st.FOLD_FLAG if args.fold else 0)
                              | (st.PVQ_FLAG if args.pvq else 0)
                              | (st.PVQ_COMPACT_FLAG if args.pvq_compact else 0)
                              | (st.MS_FLAG if ms_rows is not None else 0)
                              | (st.ERB_FLAG if args.erb_bands else 0)
+                             | (st.TNS_FLAG if tns_on else 0)
                              | (st.shape_block_shift(sblock) << st.SHAPE_BLOCK_SHIFT_W
                                 if args.fill_shape and sblock != st.SHAPE_BLOCK else 0),
                        gain=gain)

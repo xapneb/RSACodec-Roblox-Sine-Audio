@@ -55,6 +55,13 @@ MAX_BITS = 16
 # 1<<w every call, which is a Python allocation on the end of every field the writer is handed.
 _MASK = [(1 << w) - 1 for w in range(64)]
 FILL_FLAG = 1  # header flag bit 0: this stream carries a dead-band noise fill field
+# Band folding in place of the noise fill: dead bands above the crossover get the longest contiguous
+# run of live bands below it mirrored up, scaled to the same fill level words noise would use. It
+# reconstructs from `b` and the decoded spectrum, so it costs no new side info - but it changes the
+# samples an existing FILL_FLAG file decodes to, so the file has to say it. FOLD_FLAG is header bit
+# 10; old files clear decode as noise, byte for byte. FOLD is the probe-only override for in-process
+# experiments that do not go through a header; production paths read the flag into `fold=`.
+FOLD = False
 # Header flag bit 2: a float32 playback gain follows the payload-length table. Quantizing a
 # waveform that is already on the rail reconstructs hot, and by how much is a property of
 # that waveform. A constant pad (the 6 dB one) still clips the next hotter file and quiets
@@ -78,6 +85,13 @@ MS_FLAG = 16
 # cost is everything else: a decoder that ignores the bit reads the wrong widths and desyncs on the
 # first frame, so it is honoured, not noticed.
 ERB_FLAG = 512
+# Header flag bit 10: dead bands above the crossover are band-folded from the longest contiguous
+# run of live bands below it, scaled to each band's fill level word, instead of drawn as white
+# noise. It reuses the fill words and the frame grammar unchanged, so the payload is byte-for-byte
+# what the noise arm writes; only the decoder's reconstruction differs. The source run is derived
+# from b, so the flag adds no field - but it changes what the samples are, which is why a decoder
+# must read it rather than guess, and why a file that says nothing still decodes to noise.
+FOLD_FLAG = 1024
 # Header flag bit 7: the pyramid field carries no count and no fixed top bit.
 #
 # Two pieces of a band's field were paying for arithmetic the decoder can do itself:
@@ -744,7 +758,7 @@ def quantise_bands(A_band, E_band, b_band):
 
 
 def reconstruct_bands(E_band, b_band, mant, levels=None, frame=0, width=16, shape=None,
-                      pulses=None):
+                      pulses=None, fold=False, widths=None, tns=None):
     """
     The one reconstruction formula. Encoder and decoder both call this, so agreement is not a
     thing that can drift. levels=None means no fill, which is the whole point of putting it in
@@ -754,9 +768,30 @@ def reconstruct_bands(E_band, b_band, mant, levels=None, frame=0, width=16, shap
     pulses is the pyramid replacement for live bands, band-major. Those bands are written
     with zero mantissas, so a nonzero pulse bin is the whole sample. A zero row is not a
     pyramid band: dead-band noise is left where it was drawn.
+    fold replaces the dead-band noise fill with band folding (FOLD_FLAG). widths, when present,
+    is the per-band bin count of a ragged geometry; left out every band has `width` bins. Fold
+    does not require fill level words: with neither fill nor shape in the file it mirrors the
+    source bins at their own amplitude instead of scaling to a per-band word.
     """
     X = band_steps(E_band, b_band)[:, None] * mant.astype(np.float64)
-    if levels is not None or shape is not None:
+    # Pulses are the live bands' samples in pyramid mode. They must be in X before folding:
+    # pyramid bands carry zero mantissas, so folding first would read an all-zero source run
+    # and leave the dead high bands silent, making the fold do nothing on --pvq files. Pulses
+    # only land on live bands and the floor only writes dead bands, so the noise path is
+    # unchanged by putting the overlay first.
+    if pulses is not None:
+        p = np.asarray(pulses, np.float64).reshape(X.shape)
+        hit = p != 0.0
+        X[hit] = p[hit]
+    # The prediction filter's inverse, and the order is the whole argument: live bands first,
+    # floor second. A dead band is filled from the frame the ear would hear, not from a frame the
+    # codec only half decoded, and folding reads the live bins the same way. That is also why the
+    # level words keep their meaning: a band's word still describes that band's own energy in the
+    # audio, which is what the encoder fitted the level to in the first place.
+    if tns is not None:
+        X = tns_filter_stack(X, tns, widths=widths, width=width)
+    levelled = levels is not None or shape is not None
+    if levelled or fold or FOLD:
         # One draw per band. A lit shape word replaces the run's level, and the noise is a
         # function of (frame, band) only, so drawing the winning level once is the same sample
         # the previous order produced by drawing the run and then overwriting it.
@@ -765,11 +800,10 @@ def reconstruct_bands(E_band, b_band, mant, levels=None, frame=0, width=16, shap
             _write_run_levels(lvl, dead_runs(b_band), levels)
         if shape is not None:
             _write_shape_levels(lvl, shape)
-        X = _draw_floor(X, lvl, frame, width)
-    if pulses is not None:
-        p = np.asarray(pulses, np.float64).reshape(X.shape)
-        hit = p != 0.0
-        X[hit] = p[hit]
+        if fold or FOLD:
+            X = _fold_floor(X, lvl, b_band, frame, width, widths=widths, levelled=levelled)
+        else:
+            X = _draw_floor(X, lvl, frame, width)
     return X
 
 
@@ -941,6 +975,136 @@ def _draw_floor(X_band, lvl, frame, width):
     gain = 10.0 ** (0.05 * lvl[idx])
     X_band[idx] = (v / rms[:, None]) * gain[:, None]
     return X_band
+
+
+def _fold_floor(X_band, lvl, b_band, frame, width, widths=None, levelled=True):
+    """Band folding without replaying the low band's waveform into the high band.
+
+    The high bands a dead run leaves behind are reconstructed from a live source run below the
+    crossover, scaled to the same fill/shape level words the noise arm uses. The source is still
+    the longest contiguous run of live bands below the crossover (the sparse live bands near the
+    crossover read as granular, and the noise-filled lows read as hiss), and its MDCT bins are still
+    mirrored as one contiguous, reflected sequence. Two things are different from a verbatim copy,
+    and both were audible failures of that copy:
+
+      * A coherent lifted copy carries the low band's temporal waveform upward: its pitch, formants
+        and harmonic phase become a high-frequency ghost, which is the aliasing-like "ahh" sound.
+        Here the source is whitened per source band (unit RMS, so the low band's envelope is not
+        replayed) and each target bin takes only the folded magnitude, with its sign drawn from the
+        deterministic fill hash of (frame, target band, bin). That keeps the folded spectral texture
+        but makes adjacent target bins and frames incoherent, so no source waveform is reproduced.
+      * Scaling every target band to its own level word directly puts a step in the spectral gain at
+        every band edge (measured mean 1.7-2.6 dB, 90th percentile 5-6.7 dB between adjacent target
+        bands). A stepped gain envelope is a slow, ringing convolution in time, heard as crunch.
+        The target gain is interpolated in dB between band centres, so the same level words shape a
+        continuous envelope across the high band. Dead bands below the crossover stay silent.
+
+    It is stateless and order-independent: every folded bin is a pure function of the source run's
+    decoded bins, the level words, (frame, target band, bin) and position, with no frame counter and
+    no generator state. A streaming decoder or a Luau port lands on identical numbers. widths is the
+    ragged (ERB) band bin count; None means every band is `width` bins. levelled is whether the
+    stream carries fill/shape level words: when false (fold with --no-fill) there is no target
+    envelope to interpolate, so every dead band above the crossover keeps the old raw mirrored copy
+    at its own amplitude; when true only bands with a non-NaN level word are folded.
+    """
+    live = np.asarray(b_band) > 0
+    filled = ~np.isnan(lvl)
+    if not live.any() or (levelled and not filled.any()):
+        return X_band
+
+    w = min(int(width), X_band.shape[1])
+    if w <= 0:
+        return X_band
+    src = int(np.flatnonzero(live)[-1])          # the crossover: highest live band
+
+    runs = []
+    start = None
+    for j in range(src + 1):
+        if live[j] and start is None:
+            start = j
+        if not live[j] and start is not None:
+            runs.append((start, j - start))
+            start = None
+    if start is not None:
+        runs.append((start, src + 1 - start))
+    if not runs:
+        return X_band
+    run_s, run_L = max(runs, key=lambda r: r[1])
+
+    # Source bins: the live run's contiguous MDCT bins, ascending. With level words the source is
+    # reduced to a per-band whitened magnitude texture; without them it stays the old signed copy.
+    if levelled:
+        parts = []
+        for k in range(run_s, run_s + run_L):
+            tw = min(int(widths[k]), X_band.shape[1]) if widths is not None else w
+            b = np.abs(np.asarray(X_band[k, :tw], np.float64))
+            rms = float(np.sqrt((b * b).mean())) if tw > 0 else 0.0
+            parts.append(b / rms if rms > 1e-12 else np.zeros(tw))
+        src_bins = np.concatenate(parts) if parts else np.zeros(0, np.float64)
+    else:
+        if widths is None:
+            src_bins = np.asarray(X_band[run_s:run_s + run_L, :w], np.float64).reshape(-1)
+        else:
+            parts = [np.asarray(X_band[k, :min(int(widths[k]), X_band.shape[1])], np.float64)
+                     for k in range(run_s, run_s + run_L)]
+            src_bins = np.concatenate(parts) if parts else np.zeros(0, np.float64)
+    Lb = int(src_bins.size)
+    if Lb == 0:
+        return X_band
+
+    nbands = X_band.shape[0]
+    if widths is None:
+        ws = np.full(nbands, w, np.int64)
+        starts = np.arange(nbands, dtype=np.int64) * w
+    else:
+        ws = np.minimum(np.asarray(widths, np.int64), X_band.shape[1])
+        starts = np.concatenate([[0], np.cumsum(ws[:-1])]).astype(np.int64)
+    Xc = X_band.copy()
+    target = np.arange(src + 1, nbands)
+    if target.size == 0:
+        return Xc
+
+    if levelled:
+        # Smooth target gain: level-word dB interpolated between valid band centres, evaluated per
+        # bin so the gain is continuous across band edges.
+        knot = np.flatnonzero(filled)
+        knot_x = starts[knot] + ws[knot] * 0.5
+        knot_db = lvl[knot]
+        max_tw = int(ws[target].max())
+        pos = starts[target, None] + np.arange(max_tw)[None, :] + 0.5
+        gain = 10.0 ** (0.05 * np.interp(pos, knot_x, knot_db))
+        # Deterministic signs for folded magnitudes: same hash as the noise fill, keyed on the
+        # target band and frame so the fold stays stateless and order-independent.
+        rnd = hash_noise(max_tw, int(frame), target)
+        signs = np.where(rnd >= 0.0, 1.0, -1.0)
+    else:
+        gain = signs = None
+
+    d_base = 0
+    for j in range(src + 1, nbands):
+        tw = int(ws[j])
+        if tw <= 0:
+            continue
+        if not levelled or not np.isnan(lvl[j]):
+            d = d_base + np.arange(tw, dtype=np.int64)
+            if Lb == 1:
+                s = np.zeros(tw, np.int64)
+            else:
+                # Reflect at the bottom of the run without repeating its endpoint: the bin sequence
+                # is src_bins[Lb-1], [Lb-2], ..., [0], [1], ..., [Lb-1], ...
+                q = d % (2 * Lb - 2)
+                s = np.where(q < Lb, Lb - 1 - q, q - (Lb - 1))
+            fold = src_bins[s]
+            if levelled:
+                rms = float(np.sqrt((fold * fold).mean()))
+                if rms > 1e-12:
+                    ti = j - (src + 1)
+                    Xc[j, :tw] = (fold / rms) * signs[ti, :tw] * gain[ti, :tw]
+            else:
+                Xc[j, :tw] = fold
+        d_base += tw
+    return Xc
+
 
 
 def fill_bands(X_band, runs, levels, frame, width):
@@ -2106,7 +2270,13 @@ def _choose_band(x, b, k_cap, refine=False):
     return int(q[0]), y[0], int(E[0])
 
 
-def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None, refine=False):
+# Rows of live bands handed to one placer/refine call. Bands are independent, and the chunk is a
+# multiple of `refine_bands`' own 256-row block, so chunking leaves every vector unchanged while
+# letting a long file report progress through the part of the encode that used to look frozen.
+PVQ_PLAN_CHUNK = 4096
+
+
+def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None, refine=False, progress=None):
     """Every frame's pyramid bands in one pass.
 
     `A3` is (frames, bands, bins). The returned records follow `plan_pvq`:
@@ -2121,6 +2291,9 @@ def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None, refine=False):
     let the placer stop short when the real bins run out; grouping the claimed bands by their
     own width is the one call site that makes a pyramid honest about a ragged grid. The flat
     grid reaches the same answer in one group, because every band shares the one width.
+
+    `progress`, when set, is called with the chunk's row count after each `PVQ_PLAN_CHUNK` rows
+    so the CLI status line moves during planning instead of only when frames begin to be written.
     """
     A3 = np.asarray(A3, np.float64)
     E = np.array(E, copy=True)
@@ -2144,12 +2317,20 @@ def plan_pvq_frames(A3, E, b, k_cap=0, synth=True, W=None, refine=False):
     for w in np.unique(ws[jj]):
         m = ws[jj] == w
         w = int(w)
-        q, y, Ee = _choose_bands(A3[ff[m], jj[m], :w], b[ff[m], jj[m]], k_cap, refine)
-        E[ff[m], jj[m]] = Ee
-        if synth:
-            pulses[ff[m], jj[m], :w] = _synth_bands(y, q, Ee, b[ff[m], jj[m]])
-        for n in range(int(m.sum())):
-            recs[int(ff[m][n])][int(jj[m][n])] = (int(q[n]), y[n])
+        fi = ff[m]
+        ji = jj[m]
+        for lo in range(0, fi.size, PVQ_PLAN_CHUNK):
+            hi = min(lo + PVQ_PLAN_CHUNK, fi.size)
+            fc = fi[lo:hi]
+            jc = ji[lo:hi]
+            q, y, Ee = _choose_bands(A3[fc, jc, :w], b[fc, jc], k_cap, refine)
+            E[fc, jc] = Ee
+            if synth:
+                pulses[fc, jc, :w] = _synth_bands(y, q, Ee, b[fc, jc])
+            for n in range(fc.size):
+                recs[int(fc[n])][int(jc[n])] = (int(q[n]), y[n])
+            if progress is not None:
+                progress(int(fc.size))
     return recs, pulses, E
 
 
@@ -2988,18 +3169,31 @@ def unpack_header(h):
 
 
 def _ms_fold(row):
-    """One decision per `MS_GROUP` bands. Each group in `row` has to agree."""
+    """One decision per `MS_GROUP` bands. Each group in `row` has to agree.
+
+    The last group may be shorter when the band count is not a multiple of MS_GROUP: the ERB grid
+    has 38 bands, so the tenth group carries two. The partial group is still one decision, and the
+    reader derives the group count from nbands with ceil rather than requiring divisibility.
+    """
     row = np.asarray(row, np.uint8).reshape(-1) & np.uint8(1)
     g = MS_GROUP
     n = int(row.size)
     if g <= 1:
         return row
-    if n % g:
-        raise ValueError(f"mid/side mask length {n} is not a multiple of {g}")
-    blocks = row.reshape(-1, g)
-    if np.any(blocks != blocks[:, :1]):
-        raise ValueError("mid/side mask changes inside a group of bands")
-    return np.ascontiguousarray(blocks[:, 0])
+    full = n // g
+    tail = n - full * g
+    groups = np.empty(full + (1 if tail else 0), np.uint8)
+    if full:
+        blocks = row[:full * g].reshape(full, g)
+        if np.any(blocks != blocks[:, :1]):
+            raise ValueError("mid/side mask changes inside a group of bands")
+        groups[:full] = blocks[:, 0]
+    if tail:
+        last = row[full * g:]
+        if np.any(last != last[0]):
+            raise ValueError("mid/side mask changes inside the last group of bands")
+        groups[full] = last[0]
+    return groups
 
 
 def _ms_choice(row):
@@ -3080,9 +3274,7 @@ def read_ms(r, nbands):
     """
     g = MS_GROUP
     n_full = int(nbands)
-    if g > 1 and n_full % g:
-        raise ValueError(f"mid/side band count {n_full} is not a multiple of {g}")
-    n = n_full // g if g > 1 else n_full
+    n = (n_full + g - 1) // g if g > 1 else n_full
     mode = r.get(2)
     if mode == 0:
         out = np.zeros(n, np.uint8)
@@ -3111,39 +3303,413 @@ def read_ms(r, nbands):
     else:
         raise ValueError(f"mid/side mode {mode}")
     if g > 1:
-        return np.repeat(out, g)
+        return np.repeat(out, g)[:n_full]
     return out
 
 
-def ms_rotate(L, R, use, width=16):
+def _ms_band_use(use, nfr, nc, width, edges, widths):
+    """Broadcast a per-band mask to coefficients on the flat or the ragged grid.
+
+    The flat path keeps the old reshape-and-broadcast so its arithmetic is unchanged bit for bit.
+    On a ragged grid there is no reshape: each coefficient is assigned its band's decision, which
+    is the same mask a reshape would build on a uniform grid.
+    """
+    U = np.asarray(use, bool)
+    if U.ndim == 1:
+        U = U[None, :]
+    if edges is None and widths is None:
+        width = int(width)
+        return U[:, :, None]
+    if widths is None:
+        w = np.diff(np.asarray(edges, np.int64))
+    else:
+        w = np.asarray(widths, np.int64).reshape(-1)
+    if int(w.sum()) != int(nc):
+        raise ValueError(f"band widths sum to {int(w.sum())}, expected {int(nc)} coefficients")
+    band_of_bin = np.repeat(np.arange(w.size, dtype=np.int64), w)
+    return U[:, band_of_bin]
+
+
+def ms_rotate(L, R, use, width=16, edges=None, widths=None):
     """Mid and side on the bands `use` marks. Mid is (L+R)/sqrt(2).
 
     The scale keeps the band's total energy, so the waterfill sees the same
     loudness it would have split across left and right. A band left unmarked
-    is copied through unchanged.
+    is copied through unchanged. `edges`/`widths` carry the ragged ERB geometry; without them
+    the fixed-width reshape is the same operation the first stereo files used.
     """
-    width = int(width)
-    Ls = np.asarray(L, np.float64).reshape(L.shape[0], -1, width)
-    Rs = np.asarray(R, np.float64).reshape(R.shape[0], -1, width)
-    u = np.asarray(use, bool)[..., None]
-    mid = (Ls + Rs) * _MS_SCALE
-    side = (Ls - Rs) * _MS_SCALE
-    return (np.where(u, mid, Ls).reshape(L.shape),
-            np.where(u, side, Rs).reshape(R.shape))
+    L = np.asarray(L, np.float64)
+    R = np.asarray(R, np.float64)
+    if edges is None and widths is None:
+        width = int(width)
+        Ls = L.reshape(L.shape[0], -1, width)
+        Rs = R.reshape(R.shape[0], -1, width)
+        u = np.asarray(use, bool)[..., None]
+        mid = (Ls + Rs) * _MS_SCALE
+        side = (Ls - Rs) * _MS_SCALE
+        return (np.where(u, mid, Ls).reshape(L.shape),
+                np.where(u, side, Rs).reshape(R.shape))
+    u = _ms_band_use(use, L.shape[0], L.shape[1], width, edges, widths)
+    mid = (L + R) * _MS_SCALE
+    side = (L - R) * _MS_SCALE
+    return np.where(u, mid, L), np.where(u, side, R)
 
 
-def ms_unrotate(M, S, use, width=16):
+def ms_unrotate(M, S, use, width=16, edges=None, widths=None):
     """Inverse of `ms_rotate`. Same scale, so an unquantized pair comes back exactly."""
-    width = int(width)
-    Ms = np.asarray(M, np.float64).reshape(M.shape[0], -1, width)
-    Ss = np.asarray(S, np.float64).reshape(S.shape[0], -1, width)
-    u = np.asarray(use, bool)[..., None]
-    left = (Ms + Ss) * _MS_SCALE
-    right = (Ms - Ss) * _MS_SCALE
-    return (np.where(u, left, Ms).reshape(M.shape),
-            np.where(u, right, Ss).reshape(S.shape))
+    M = np.asarray(M, np.float64)
+    S = np.asarray(S, np.float64)
+    if edges is None and widths is None:
+        width = int(width)
+        Ms = M.reshape(M.shape[0], -1, width)
+        Ss = S.reshape(S.shape[0], -1, width)
+        u = np.asarray(use, bool)[..., None]
+        left = (Ms + Ss) * _MS_SCALE
+        right = (Ms - Ss) * _MS_SCALE
+        return (np.where(u, left, Ms).reshape(M.shape),
+                np.where(u, right, Ss).reshape(S.shape))
+    u = _ms_band_use(use, M.shape[0], M.shape[1], width, edges, widths)
+    left = (M + S) * _MS_SCALE
+    right = (M - S) * _MS_SCALE
+    return np.where(u, left, M), np.where(u, right, S)
 
 
 def frame_count(n_samples, n2):
     """must match analyse(), which zero-pads rather than dropping the tail"""
     return int(np.ceil(n_samples / (n2 // 2))) + 1
+
+
+# ------------------------------------------------- temporal noise shaping (TNS)
+# A short prediction filter along the frequency axis of one block, run by the encoder before
+# quantisation and inverted by the decoder after it. What it is for is worth saying precisely,
+# because the name invites a claim the arithmetic does not make on its own.
+#
+# The filter is A(z) = 1 + sum_i a_i z^-i, the monic error filter of a linear prediction of the
+# coefficient sequence along frequency. The encoder writes Y = A X and quantises Y, and the
+# decoder recovers X = (1/A)(Y + e) = X + (1/A)e. The signal itself is reconstructed exactly;
+# the error is the residual error, filtered. In coefficient space the operator is a lower
+# triangular Toeplitz matrix, so one bin's error becomes a weighted sum of its neighbours'
+# residual errors with a correlation length set by the fitted envelope. That is the mechanism, it
+# is a measurable claim rather than a metaphor, and `_probe_tns.py` is what tests it: it scores
+# the decoded error against each bin's own level and says whether the error moved under the
+# peaks or just got redistributed.
+#
+# Three rules keep it a stream and not an experiment.
+#
+#   * What is transmitted is the reflection coefficients, not the taps. A linear prediction of a
+#     spectrum is routinely ill-conditioned, and quantising the taps can put the inverse filter's
+#     pole outside the unit circle, which is a decoder that runs away. The step-up recursion is
+#     stable exactly while |k_i| < 1, and the field's grid is built so it can never name +-1, so a
+#     quantised filter cannot be unstable.
+#   * The encoder's filter is the one the code carries. Both sides expand k with the same
+#     recursion and the encoder predicts, prices and reconstructs with that expansion, so a
+#     coefficient the grid could not hold is absent or coarse rather than different.
+#   * Nothing about it is guessed. `tns_order` comes from n2, the coefficient widths are grammar,
+#     and the count field says how many taps exist, so a decoder has no decision to make and a
+#     rate search has nothing it can charge for twice.
+#
+# It is header-flagged (TNS_FLAG, header bit 11) because it changes samples: the same counts and
+# the same mantissas decode to different numbers with the bit set, and a file that says nothing
+# keeps the samples it was written for.
+#
+# What it is not is a replacement for the dead-band floor. The fill and the fold are drawn after
+# the inverse filter, on the reconstructed frame, so a level word keeps meaning "this band's own
+# energy" instead of describing a whitened spectrum nobody can hear.
+
+TNS_FLAG = 2048
+# Header bit 11: the frame's coefficients passed through a prediction filter before the mantissas
+# were taken, and the decoder inverts it. The filter's coefficients are this frame's side info,
+# read ahead of the frame the way the mid/side mask is read ahead of channel 0's.
+#
+# Taps along frequency that a block of this length carries. It is a function of n2 and nothing
+# else, so both sides derive it; the cap is not physics, it is the point past which an order-8
+# prediction of a 2048-bin envelope buys a response the frame cannot use and pays bits for.
+TNS_ORDER_MAX = 8
+# Grid per coefficient, front to back: a signed field of that many bits reading
+# k = q / 2**(B-1), clipped on both sides to +-(1 - 2**(1-B)) so no code names +-1. Steep at the
+# front and coarse at the back for the reason any LPC field has the same shape: the first taps set
+# the slope the whole response follows, and the last taps of an order-8 prediction are usually
+# telling the decoder nothing. Summed, a full eight-tap frame costs 34 bits.
+TNS_COEF_BITS = (5, 4, 4, 4, 4, 3, 3, 3)
+# Largest grid step the encoder will accept before it calls the fit hopeless. Two reflection
+# coefficients a whole grid step apart is the same statement as a filter the code cannot carry.
+_TNS_EPS = 1e-12
+
+
+def tns_order(n2):
+    """Taps a block of this length carries. Derived from n2, because that is what bounds the
+    transform's own frequency resolution and the decoder has n2 from the header."""
+    return int(max(1, min(TNS_ORDER_MAX, int(n2) // 512)))
+
+
+def tns_count_bits(order):
+    """Bits to name how many of `order` coefficients a frame sends."""
+    return max(1, (int(order) - 1).bit_length())
+
+
+def tns_coef_bits(i, bits=None):
+    """Grid width of coefficient i. Past the end of the table the last entry stands, so a wider
+    order keeps working and keeps costing the same."""
+    tab = TNS_COEF_BITS if bits is None else tuple(bits)
+    j = min(int(i), len(tab) - 1)
+    return int(tab[j])
+
+
+def tns_quantise(k, order=None, bits=None):
+    """Round the fit onto the field's grid.
+
+    `k` is what Levinson-Durbin produced; this returns what both sides will run their filter on,
+    plus how many of the taps that leaves. A coefficient that rounds to zero is still in the
+    filter if a later one survives, because the count is the last *nonzero* one and not a count of
+    nonzero taps - the zeros inside the run are real zeros of the encoder's filter either way.
+    """
+    k = np.atleast_2d(np.asarray(k, np.float64))
+    order = k.shape[1] if order is None else int(order)
+    kq = np.zeros_like(k)
+    for i in range(order):
+        scale = float(1 << (tns_coef_bits(i, bits) - 1))
+        kq[:, i] = np.clip(np.rint(k[:, i] * scale), 1.0 - scale, scale - 1.0) / scale
+    return kq, _tns_count(kq)
+
+
+_TNS_JIT = getattr(_BITS, "lpc_inverse", None)
+
+
+def _tns_count(kq):
+    """One past the last coefficient that is not zero, per row."""
+    nz = np.flatnonzero(kq != 0.0) if kq.ndim == 1 else None
+    if kq.ndim == 1:
+        return int(nz[-1] + 1) if nz.size else 0
+    out = np.zeros(kq.shape[0], np.int64)
+    hit = kq != 0.0
+    idx = np.flatnonzero(hit)
+    if idx.size:
+        rows = idx // kq.shape[1]
+        cols = idx % kq.shape[1]
+        np.maximum.at(out, rows, cols + 1)
+    return out
+
+
+def _tns_lpc(k):
+    """Step-up recursion, parcor to the monic error filter, row by row.
+
+    This is the only place the taps are formed, and it is arithmetic the decoder runs too. The
+    update is A_i[m] = A_{i-1}[m] + k_i A_{i-1}[i-m]: the reversed slice is read before anything is
+    written, which is the one place a careless vectorisation gets the recursion wrong.
+    """
+    k = np.atleast_2d(np.asarray(k, np.float64))
+    L = int(k.shape[1])
+    A = np.zeros((k.shape[0], L + 1), np.float64)
+    A[:, 0] = 1.0
+    for i in range(1, L + 1):
+        ki = k[:, i - 1:i]
+        if i > 1:
+            A[:, 1:i] = A[:, 1:i] + ki * A[:, 1:i][:, ::-1]
+        A[:, i] = ki[:, 0]
+    return A
+
+
+def tns_predict(X, k):
+    """Y = A X along frequency: the prediction, and the spectrum the quantiser is given.
+
+    FIR, so it goes through numpy in one call per tap and needs no recursion. Bins with fewer than
+    i of history see nothing added, which is the zero-initial-condition choice the inverse makes the
+    same way. A frame whose `k` is all zeros comes back untouched, and that is what an off frame
+    means.
+    """
+    X = np.atleast_2d(np.asarray(X, np.float64))
+    Y = X.copy()
+    if k is None:
+        return Y
+    A = _tns_lpc(k)
+    if A.shape[0] == 1 and X.shape[0] > 1:
+        A = np.repeat(A, X.shape[0], axis=0)
+    for i in range(1, A.shape[1]):
+        if np.any(A[:, i]):
+            Y[:, i:] = Y[:, i:] + A[:, i:i + 1] * X[:, :-i]
+    return Y
+
+
+def tns_synthesise(Y, k):
+    """X = (1/A) Y along frequency: the inverse recursion, which is where the shaping happens.
+
+    Sequential by construction, in the same order the compiled path walks it, so the machine that
+    has the JIT and the machine that does not agree sample for sample. Everything the error costs
+    is here: a residual error on any bin arrives at this bin and at its neighbours with the weights
+    of the inverse filter.
+    """
+    Y = np.atleast_2d(np.asarray(Y, np.float64))
+    if k is None:
+        return Y
+    A = _tns_lpc(k)
+    if A.shape[0] == 1 and Y.shape[0] > 1:
+        A = np.repeat(A, Y.shape[0], axis=0)
+    # No size threshold: the decoder calls this one frame at a time, and one row of bins is
+    # already 2048 values. An earlier `>= 1 << 12` gate sent every real frame to the pure Python
+    # recursion below (about 5 ms per frame) while the JIT path takes microseconds; the fallback
+    # is what RSC3_NO_JIT=1 is for, not a size class.
+    if _TNS_JIT is not None:
+        return _TNS_JIT(Y, A)
+    nc = Y.shape[1]
+    out = np.empty_like(Y)
+    L = A.shape[1] - 1
+    # One vector row per frequency bin: the recursion is sequential along frequency and parallel
+    # across frames, and that is the only way both can be true at once.
+    #
+    # The first `head` bins are not free. `predict` writes the taps' history as zero for bins that
+    # have none, so the inverse has to run from bin 1 and subtract whatever it has already made;
+    # copying the first L bins of Y through, which is what a head loop does, leaves the frame's
+    # lowest bins filtered by 1 instead of by 1/A and is an error the whole block then carries.
+    out[:, 0] = Y[:, 0]
+    for n in range(1, nc):
+        s = Y[:, n].copy()
+        for i in range(1, min(L, n) + 1):
+            s -= A[:, i] * out[:, n - i]
+        out[:, n] = s
+    return out
+
+
+def tns_response_db(k, n_coef, n_fft=None):
+    """20 log10 |A(e^{j w})| on the grid the block actually resolves.
+
+    Bin k sits at w_k = pi (k + 0.5) / n_coef, which is what the DCT-IV kernel of this transform
+    says, and the same fact is used nowhere else. This is what makes the mask mean what the
+    encoder means: a residual noise of N dB becomes N + response dB of audio noise, so a threshold
+    that hides audio at T has to be stated in the coded domain as T + response. Where the fit says
+    the signal is loud the response is negative, and the encoder is asked to be *more* careful
+    there, which is the whole shaping claim in one sign.
+    """
+    A = _tns_lpc(k)
+    L = A.shape[1] - 1
+    w = np.pi * (np.arange(n_coef) + 0.5) / float(n_coef)
+    z = np.exp(-1j * w)
+    pw = np.arange(L + 1, dtype=np.float64)[:, None]
+    Z = np.power(z[None, :], pw)
+    step = max(1, int(1 << 22 // max(1, (L + 1) * n_coef * 16)))
+    out = np.empty((A.shape[0], n_coef), np.float64)
+    for s in range(0, A.shape[0], step):
+        vals = np.einsum("ml,lk->mk", A[s:s + step], Z)
+        out[s:s + step] = 20.0 * np.log10(np.maximum(np.abs(vals), _TNS_EPS))
+    return out
+
+
+def write_tns(w, k, order=None):
+    """One frame's filter. Returns the bits it took.
+
+    Off is one bit. On is that bit, a count, and then the coefficients the frame still has. The
+    count is the last one that is not zero rather than a number of nonzero ones, because the zeros
+    inside the run belong to the encoder's filter and the decoder has to expand the same one.
+    """
+    k = np.asarray(k, np.float64).reshape(-1)
+    n = int(_tns_count(k.reshape(1, -1))[0])
+    if order:
+        n = min(n, int(order))
+    if n == 0:
+        w.put(0, 1)
+        return 1
+    t0 = w.bits()
+    w.put(1, 1)
+    w.put(n - 1, tns_count_bits(order or k.size))
+    for i in range(n):
+        b = tns_coef_bits(i)
+        scale = 1 << (b - 1)
+        v = int(np.rint(k[i] * scale))
+        v = int(np.clip(v, -(scale - 1), scale - 1))
+        w.put(v & ((1 << b) - 1), b)
+    return w.bits() - t0
+
+
+def read_tns(r, order):
+    """The mirror of `write_tns`: (k, bits), with k None meaning the frame was not filtered.
+
+    The count includes the one-bit flag. `write_tns` returns the whole field it wrote, and a reader
+    that reported only what came after the flag was under-asking by one bit per frame — harmless to
+    the samples, fatal to the claim that the reader's bits are what the writer spent.
+    """
+    t0 = r.tell()
+    if r.get(1) == 0:
+        return None, r.tell() - t0
+    n = r.get(tns_count_bits(order)) + 1
+    k = np.zeros(int(order), np.float64)
+    for i in range(n):
+        b = tns_coef_bits(i)
+        v = r.get(b)
+        lim = 1 << (b - 1)
+        k[i] = ((v - (1 << b)) if v >= lim else v) / float(lim)
+    return k, r.tell() - t0
+
+
+def tns_field_bits(k, order=None):
+    """What `write_tns` spends over a stack of frames, without writing it."""
+    k = np.atleast_2d(np.asarray(k, np.float64))
+    order = k.shape[1] if order is None else int(order)
+    n = _tns_count(k)
+    if np.ndim(n) == 0:
+        n = np.atleast_1d(n)
+    bits = np.where(n > 0, 1 + tns_count_bits(order), 1).astype(np.int64)
+    for i in range(int(n.max()) if n.size else 0):
+        bits += np.where(n > i, tns_coef_bits(i), 0)
+    return int(bits.sum())
+
+
+def tns_boost_db(k, n_coef):
+    """How far each frame's inverse filter lifts a bin, in dB. The gate a response ceiling reads.
+
+    A bin where the fit's response is 20 dB down is a bin the decoder's inverse filter lifts by
+    20 dB, so this is the number that separates a shaping filter from a resonator, and it is not
+    the same number as the prediction gain: a fit can be accurate and still be unsafe, which is
+    exactly the shape of the answer the measurements came back with.
+    """
+    resp = tns_response_db(k, n_coef)
+    return np.max(-resp, axis=1) if resp.ndim > 1 else float(np.max(-resp))
+
+
+def tns_enabled(k):
+    """Which frames a filter array actually filters. A row of all zeros is the same statement as
+    no filter at all, and both sides treat it that way."""
+    k = np.atleast_2d(np.asarray(k, np.float64))
+    return np.any(k != 0.0, axis=1)
+
+
+def _tns_flat_cols(widths, width):
+    """The band stack's columns in coefficient order, padded columns dropped. Cached, because a
+    file asks for the same geometry once per frame and nothing about it moves."""
+    key = (tuple(int(v) for v in np.asarray(widths).reshape(-1)), int(width))
+    hit = _TNS_FLAT_CACHE.get(key)
+    if hit is None:
+        w = np.asarray(key[0], np.int64)
+        cols = np.empty(int(w.sum()), np.int64)
+        off = 0
+        for j, wj in enumerate(w):
+            cols[off:off + wj] = j * key[1] + np.arange(wj)
+            off += wj
+        _TNS_FLAT_CACHE[key] = cols
+        hit = cols
+    return hit
+
+
+_TNS_FLAT_CACHE = {}
+
+
+def tns_filter_stack(X3, k, widths=None, width=16):
+    """The inverse filter across a band stack, in coefficient order.
+
+    A stack is not a reshape when the grid is ragged, and the padded columns are not coefficients.
+    Both are dropped on the way out and put back zero on the way in, which is what a coefficient
+    row is: the padding never had a value for the filter to see.
+    """
+    if k is None:
+        return X3
+    k = np.asarray(k, np.float64).reshape(-1)
+    if not np.any(k != 0.0):
+        return X3
+    if widths is None:
+        row = X3.reshape(1, -1)
+        return tns_synthesise(row, k).reshape(X3.shape)
+    cols = _tns_flat_cols(widths, width)
+    flat = X3.reshape(1, -1)[:, cols]
+    back = tns_synthesise(flat, k)
+    out = np.zeros_like(X3.reshape(1, -1))
+    out[:, cols] = back
+    return out.reshape(X3.shape)
+

@@ -50,6 +50,7 @@ def one(path):
     flags = h["flags"]
     fill = bool(flags & st.FILL_FLAG)
     shape = bool(flags & st.SHAPE_FLAG)
+    fold = bool(flags & st.FOLD_FLAG)
     pvq = bool(flags & st.PVQ_FLAG)
     compact = pvq and bool(flags & st.PVQ_COMPACT_FLAG)
     ms = bool(flags & st.MS_FLAG)
@@ -88,7 +89,7 @@ def one(path):
             for f in range(nfr):
                 E, b, mant, codes, words, pulses, _mask = frames[f]
                 X[f] = st.reconstruct_bands(E, b, mant, codes, f, width, shape=words,
-                                           pulses=pulses).reshape(-1)
+                                           pulses=pulses, fold=fold).reshape(-1)
             t_recon = time.perf_counter() - t0
 
             # stage 3: synthesis, the part that is already exact

@@ -291,6 +291,28 @@ if HAVE_NUMBA:
                 corr += best_ax
         return y
 
+    @njit(cache=True, nogil=True, fastmath=False)
+    def lpc_inverse(Y, A):
+        """Rows of `Y` through 1/A(z) along the row, with zero state before the first bin.
+
+        This is the decoder half of frequency-axis prediction filtering, and it is sequential
+        because a bin's reconstruction is what the bin before it says. Nothing about a frame can go
+        through one numpy call, which is the whole reason the JIT carries it. The reference loop in
+        `rsc3_stream.tns_synthesise` walks the same arithmetic in the same order, so the two paths
+        agree sample for sample and the JIT is a faster codec rather than a different one.
+        """
+        nfr, nc = Y.shape
+        L = A.shape[1] - 1
+        out = np.empty_like(Y)
+        for f in range(nfr):
+            for n in range(nc):
+                s = Y[f, n]
+                top = L if L < n else n
+                for i in range(1, top + 1):
+                    s -= A[f, i] * out[f, n - i]
+                out[f, n] = s
+        return out
+
 else:                                   # pragma: no cover - the path a box without the JIT takes
     # Everything here is the reader's own per-symbol walk, which is slower and correct.
     rice_decode = None
@@ -299,3 +321,4 @@ else:                                   # pragma: no cover - the path a box with
     pvq_band = None
     pvq_band_fixed = None
     pvq_place = None
+    lpc_inverse = None

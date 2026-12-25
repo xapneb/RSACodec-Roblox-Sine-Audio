@@ -186,8 +186,11 @@ def loop_check(src):
         for tag, key, vals in PROBES:
             for v in vals:
                 set_all({key: v})
-                fast = np.take(np.atleast_2d(r3.threshold_dbfs(adb, sr, nc, psycho="erb"))[fr],
-                               rep, axis=1)
+                # The shipping erb path also blends in the bin mask (MASK_HYBRID_BIN_DB); disable
+                # that here so this compares the band kernel itself against the hand loop.
+                fast = np.take(np.atleast_2d(
+                    r3.threshold_dbfs(adb, sr, nc, psycho="erb", blend_bin_db=None))[fr],
+                    rep, axis=1)
                 slow = skirt_by_hand(adb[fr], sr, edges, zmid, **{LOOP_KWARGS[key]: v})
                 set_all({})
                 d = float(np.max(np.abs(fast - slow)))
@@ -198,6 +201,16 @@ def loop_check(src):
                 # definition, not that a second axis was pointed correctly.
                 print(f"      {tag:<15} {v:+.2f}   vectorized and loop agree to {d:.2e} dB   "
                       f"{'ok' if d <= 1e-9 else 'MISMATCH'}", flush=True)
+        # The shipping erb threshold is the higher of the band mask and the shifted bin mask.
+        # Check that composition directly, on every bin of these frames rather than one per band.
+        set_all({})
+        fast_hybrid = np.atleast_2d(r3.threshold_dbfs(adb[fr], sr, nc, psycho="erb"))
+        band_only = np.atleast_2d(r3.mask_db_erb(adb[fr], sr, nc, blend_bin_db=None))
+        bin_shift = np.atleast_2d(r3.mask_db(adb[fr], sr, nc)) + r3.MASK_HYBRID_BIN_DB
+        d_hybrid = float(np.max(np.abs(fast_hybrid - np.maximum(band_only, bin_shift))))
+        bad += (d_hybrid > 1e-9) * 1
+        print(f"      hybrid max(band, bin+{r3.MASK_HYBRID_BIN_DB:.0f} dB) agrees to "
+              f"{d_hybrid:.2e} dB   {'ok' if d_hybrid <= 1e-9 else 'MISMATCH'}", flush=True)
         # And the check has teeth: the wrong broadcast has to be distinguishable here or agreeing
         # with the loop is worth nothing, so a zero gap fails the gate rather than passing quietly.
         gap = orientation_gap(adb[fr], edges, zmid, s_level=0.15, s_cf=0.6)

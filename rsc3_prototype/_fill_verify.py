@@ -84,6 +84,7 @@ def decode_stream(path):
     flags = h["flags"]
     fill = bool(flags & st.FILL_FLAG)
     shape = bool(flags & st.SHAPE_FLAG)
+    fold = bool(flags & st.FOLD_FLAG)
     ms = bool(flags & st.MS_FLAG)
     # Every one of these comes off the header, the same way the shipping decoder takes it. Handing
     # read_frame the module's default shape span instead of the file's is a desync with no error
@@ -109,7 +110,7 @@ def decode_stream(path):
                 else:
                     e, b, m, lv = got
                     wd = None
-                X.append(st.reconstruct_bands(e, b, m, lv, f, width, shape=wd))
+                X.append(st.reconstruct_bands(e, b, m, lv, f, width, shape=wd, fold=fold))
             else:
                 e, b, m = st.read_frame(r, pe, pb, width)
                 X.append(st.reconstruct_bands(e, b, m))

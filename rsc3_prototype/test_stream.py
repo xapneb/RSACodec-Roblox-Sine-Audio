@@ -242,6 +242,17 @@ legacy = cur.shape_block(cur.FILL_FLAG | cur.SHAPE_FLAG | cur.PVQ_FLAG
 unit = cur.shape_block(cur.SHAPE_UNIT | cur.SHAPE_BLOCK_SHIFT) == cur.SHAPE_BLOCK_BAND
 check("the header says how wide a shape word is", geom and legacy and unit,
       f"1/2/4/8/16 round-trip, and a file that says nothing reads {cur.SHAPE_BLOCK}")
+# FOLD_FLAG is header bit 10 and must not collide with any flag a decoder already reads. A file
+# that says nothing still decodes as noise (the bit reads clear); a file that sets it reads it back.
+old_h = cur.unpack_header(cur.pack_header(48000, 1, N2, W, 4800, 256, [0], flags=0))
+new_h = cur.unpack_header(cur.pack_header(48000, 1, N2, W, 4800, 256, [0],
+                                          flags=cur.FOLD_FLAG))
+taken = (cur.FILL_FLAG | cur.SHAPE_FLAG | cur.GAIN_FLAG | cur.PVQ_FLAG | cur.MS_FLAG
+         | cur.SHAPE_BLOCK_SHIFT | cur.PVQ_COMPACT_FLAG | cur.SHAPE_UNIT | cur.ERB_FLAG)
+check("the header carries band folding, and old files read it clear",
+      cur.FOLD_FLAG & taken == 0 and not (old_h["flags"] & cur.FOLD_FLAG)
+      and bool(new_h["flags"] & cur.FOLD_FLAG),
+      f"FOLD_FLAG={cur.FOLD_FLAG}, old flags={old_h['flags']}, new flags={new_h['flags']}")
 
 # 4 ------------------------------------------------------------------ shape field
 # The shape field is new grammar with a derived region, so its whole correctness claim is that
@@ -795,6 +806,185 @@ for f in range(len(r_off)):
 check("closed-loop refinement leaves the field cost unchanged", cost_same and k_same,
       f"K and gain untouched, field cost identical, scores never lower: {score_ok}")
 
+# (f) mid/side on the ragged grid. 38 ERB bands are ten groups of four with a two-band tail; the
+# writer folds a per-band row to one decision per group and the reader repeats it back, so the
+# partial last group is a grammar fact and not a detail the caller can guess. The flat path keeps
+# the old reshape arithmetic bit for bit, and the ragged rotate/unrotate pair is the inverse.
+ms_group_row = np.array([1, 0, 1, 0, 0, 1, 0, 0, 1, 1], np.uint8)
+ms_ragged = np.repeat(ms_group_row, cur.MS_GROUP)[:erb_nb]
+wms = cur.Writer()
+spent_ms = cur.write_ms(wms, ms_ragged)
+written_ms = wms.bits()
+ms_blob = wms.done()
+got_ms = cur.read_ms(cur.Reader(ms_blob), erb_nb)
+check("a ragged mid/side mask round-trips with its partial last group",
+      np.array_equal(got_ms, ms_ragged) and spent_ms == cur.ms_bits(ms_ragged)
+      and spent_ms == written_ms,
+      f"{erb_nb} bands -> {(erb_nb + cur.MS_GROUP - 1) // cur.MS_GROUP} groups, "
+      f"{spent_ms} bits, tail {int(ms_ragged[-1])}")
+bad_ms = ms_ragged.copy()
+bad_ms[-1] ^= 1
+rejected_ms = False
+try:
+    cur.write_ms(cur.Writer(), bad_ms)
+except ValueError:
+    rejected_ms = True
+check("a split inside the partial mid/side group is refused", rejected_ms,
+      "a group is one decision, tail included")
+rng_ms = np.random.default_rng(29)
+Lms = rng_ms.standard_normal((3, NC))
+Rms = rng_ms.standard_normal((3, NC))
+use_flat = np.tile(np.array([1, 0, 1, 0, 1, 0, 0, 1], np.uint8), NC // W // 8 + 1)[:NC // W]
+use_flat = np.broadcast_to(use_flat, (3, NC // W)).astype(np.uint8)
+Lf = Lms.reshape(3, NC // W, W)
+Rf = Rms.reshape(3, NC // W, W)
+uf = use_flat[..., None]
+ref_m = (Lf + Rf) * cur._MS_SCALE
+ref_s = (Lf - Rf) * cur._MS_SCALE
+flat_m, flat_s = cur.ms_rotate(Lms, Rms, use_flat, W)
+flat_ok = (np.array_equal(flat_m, np.where(uf, ref_m, Lf).reshape(Lms.shape))
+           and np.array_equal(flat_s, np.where(uf, ref_s, Rf).reshape(Rms.shape)))
+use_r = np.repeat(ms_group_row, cur.MS_GROUP)[:erb_nb].reshape(1, -1)
+use_r = np.broadcast_to(use_r, (3, erb_nb)).astype(np.uint8)
+rm, rs = cur.ms_rotate(Lms, Rms, use_r, W, edges=erb_edges, widths=erb_W)
+rl, rr = cur.ms_unrotate(rm, rs, use_r, W, edges=erb_edges, widths=erb_W)
+check("mid/side helpers preserve the flat reshape and invert on the ragged grid",
+      flat_ok and np.allclose(rl, Lms, rtol=0.0, atol=1e-12)
+      and np.allclose(rr, Rms, rtol=0.0, atol=1e-12),
+      "flat path bit-identical to the old reshape; ragged rotate -> unrotate to 1e-12")
+
+# ------------------------------------------------- frequency-axis prediction (header bit 11)
+# The one piece of this grammar that changes samples rather than fields, so it gets checked as a
+# pair of claims: the field reads back as the filter that was written, and the filter is the same
+# transform on both sides of the wire. The second claim is where a bug already lived: the inverse
+# recursion copied the first `order` bins through untouched, which left the block's lowest bins
+# filtered by 1 instead of 1/A and was invisible to the field test, because the bits were perfect
+# while the samples were not.
+tns_ok = True
+tns_detail = []
+for order_fit in (1, 2, 8):
+    for nfr_t in (3, 5):
+        rng_t = np.random.default_rng(order_fit * 10 + nfr_t)
+        k_t = rng_t.uniform(-0.9, 0.9, (nfr_t, order_fit))
+        k_q, _c = cur.tns_quantise(k_t, order=order_fit)
+        # What the frame carries is `order` taps, so a shorter fit is what it is padded with zeros
+        # to: the field's own count says how many are named, the rest read zero, and both sides
+        # run the same polynomial either way.
+        order_w = cur.tns_order(N2)
+        k_w = np.zeros((nfr_t, order_w), np.float64)
+        k_w[:, :order_fit] = k_q
+        w_t = cur.Writer()
+        spent_t = [cur.write_tns(w_t, k_w[f], order_w) for f in range(nfr_t)]
+        rd = cur.Reader(w_t.done())
+        k_back = []
+        bits_back = []
+        for f in range(nfr_t):
+            kk, nb = cur.read_tns(rd, order_w)
+            k_back.append(kk)
+            bits_back.append(nb)
+        # A row the grid zeroed out is an off frame to both sides, which is not the same as a row
+        # that was never written: it costs the one bit and filters nothing.
+        exp = [None if not np.any(row) else row for row in k_w]
+        same_k = all((a is None) == (b is None) and (a is None or np.array_equal(a, b))
+                     for a, b in zip(k_back, exp))
+        same_bits = spent_t == bits_back
+        # And the samples: a block predicted then synthesised is the block it was. The head bins are
+        # the part this used to get wrong, so a row that has nothing but a head bin is in the set.
+        X_t = np.zeros((nfr_t, NC))
+        X_t[:, 0] = 0.7
+        X_t[:, 1] = -0.3
+        X_t[:, 2::13] = 0.25
+        rec_t = cur.tns_synthesise(cur.tns_predict(X_t, k_q), k_q)
+        same_y = float(np.max(np.abs(rec_t - X_t))) < 1e-12
+        # An off frame is one bit and no filter, and a zero row is the same statement.
+        off = cur.tns_enabled(np.zeros((1, order_w)))[0]
+        tns_ok = tns_ok and same_k and same_bits and same_y and not off
+        tns_detail.append(f"o{order_fit}:{nfr_t}f {sum(spent_t)}b max|err|={np.max(np.abs(rec_t - X_t)):.1e}")
+check("the prediction field reads back as the filter that was written", tns_ok,
+      "; ".join(tns_detail[:4]) + ("" if tns_ok else "  *** filter or bits disagree"))
+
+# The estimator has to agree with the writer over a stack, or the rate solve prices the file wrong
+# and `set for N kbit/s` is a claim about arithmetic and not about bytes.
+k_est = np.zeros((64, 8), np.float64)
+k_est[3:8, 0] = 0.4
+k_est[11:20, :3] = -0.25
+k_est[25:40, :5] = 0.125
+k_est[5:7, 0] = 0.0  # frames that came back all zero are off, and cost one bit each
+w_est = cur.Writer()
+for f in range(64):
+    cur.write_tns(w_est, k_est[f], cur.tns_order(N2))
+est_bits = cur.tns_field_bits(k_est, cur.tns_order(N2))
+check("the prediction field's estimator matches the writer over a stack",
+      est_bits == w_est.bits(),
+      f"model {est_bits} b, writer {w_est.bits()} b, "
+      f"{int(cur.tns_enabled(k_est).sum())} of 64 frames on, "
+      f"{w_est.bits() - int(cur.tns_enabled(k_est).sum())} of them coefficients")
+
+# The reconstruction the two sides share. This is where the filter's inverse is applied to the band
+# stack, so a stack that is ragged must hand back the padded columns as zeros and the real ones as
+# filtered, and an all-zero filter must be indistinguishable from no filter at all.
+k_r = np.zeros(2, np.float64)
+k_r[0] = 0.375
+widths_r = [2, 3, 1]
+# One frame's stack: band rows, `width` bins each, three of the twelve columns not coefficients.
+X3_r = (np.arange(3 * 4, dtype=np.float64).reshape(3, 4) + 1.0)
+Y_r = cur.tns_filter_stack(X3_r, k_r, widths=widths_r, width=4)
+pad = np.zeros((3, 4), bool)
+for j, wj in enumerate(widths_r):
+    pad[j, wj:] = True
+only_pad = bool(np.all(Y_r[pad] == 0.0))
+moved = float(np.max(np.abs(Y_r[~pad] - X3_r[~pad]))) > 0.0
+zero_r = bool(np.array_equal(cur.tns_filter_stack(X3_r, np.zeros(2), widths=widths_r, width=4),
+                             X3_r))
+# And the claim that matters across the wire, stated the way the two sides actually do it: the encoder
+# predicts on the flat coefficient row, the decoder runs the inverse on the stack after dropping the
+# padding. Those two orders have to agree bin for bin, or a ragged file is filtering a different row
+# of numbers than the one that was fitted.
+cols_r = cur._tns_flat_cols(widths_r, 4)
+row_r = X3_r.reshape(1, -1)[:, cols_r]
+stack_r = np.zeros_like(X3_r.reshape(1, -1))
+stack_r[:, cols_r] = cur.tns_predict(row_r, k_r)
+back_r = cur.tns_filter_stack(stack_r.reshape(X3_r.shape), k_r, widths=widths_r, width=4)
+flat_err = float(np.max(np.abs(back_r[~pad] - X3_r[~pad])))
+check("the inverse filter runs on the band stack, padding included",
+      only_pad and moved and zero_r and flat_err < 1e-12,
+      f"{int(pad.sum())} padded columns back to zero, {int((~pad).sum())} real bins moved, "
+      f"predict on the flat row -> inverse on the stack round-trips to {flat_err:.1e}")
+
+# And the claim the whole mechanism rests on: a threshold that hid audio at T dB hides this frame's
+# residual at T + response dB. Read backwards, that is what makes a shaping filter safe, so the
+# sign is checked against a brute-force DFT of the same filter rather than against itself.
+k_d = np.array([[0.5, -0.25]])
+resp_d = cur.tns_response_db(k_d, 8)[0]
+w_d = np.pi * (np.arange(8) + 0.5) / 8.0
+A_d = cur._tns_lpc(k_d)[0]
+ref_d = 20.0 * np.log10(np.abs(np.polyval(A_d[::-1], np.exp(-1j * w_d))) + 1e-300)
+check("the response is the filter's own magnitude on the block's grid",
+      float(np.max(np.abs(resp_d - ref_d))) < 1e-12,
+      f"max {float(np.max(np.abs(resp_d - ref_d))):.2e} dB over 8 bins")
+
+# The encoder's side of the same claim: the mask says how much noise a bin hides, and the response
+# says how much of this frame's error arrives at that bin. A frame that lifts a bin past what its
+# mask hides is switched off, and a frame that can pay is not. This is the rule that replaced the
+# flat ceiling, so it gets checked both ways: a masked frame keeps its filter, an unmasked one loses
+# it, and a frame with no filter is never made to pay for one.
+enc_path = os.path.join(HERE, "rsc3_encode.py")
+if os.path.exists(enc_path):
+    enc_mod = load("rsc3_enc_gate", enc_path)
+    # Three frames of one geometry, two bins wide per band so the numbers say what they mean.
+    A_db_g = np.full((3, 32), -60.0)
+    thr_g = np.full((3, 32), -60.0)
+    thr_g[0] = -15.0   # 45 dB of masking over the bins that the lift lands on
+    k_g = np.array([[0.95], [0.95], [0.0]])
+    hot_g = [bool(v) for v in enc_mod.tns_affordable(A_db_g, thr_g, k_g, 32, margin=6.0)]
+    lift_g = float(np.max(np.maximum(-cur.tns_response_db(k_g[:1], 32), 0.0)))
+    check("the frame gate keeps what its mask can pay for and drops what it cannot",
+          hot_g == [False, True, False],
+          f"lift {lift_g:.1f} dB -> masked={hot_g[0]} unmasked={hot_g[1]} empty={hot_g[2]}")
+else:
+    check("the frame gate keeps what its mask can pay for and drops what it cannot", False,
+          "rsc3_encode.py not found")
+
 # The encoder's --help is the entry point - it prints the matching decode command, and it is what
 # the flags are documented in - and argparse pushes every help string through `%`-formatting on the
 # way to the terminal. One unescaped percent in a quoted measurement therefore makes the usage line
@@ -806,7 +996,8 @@ hp = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_encode.py"), "--he
 hd = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_decode.py"), "--help"],
                     capture_output=True, text=True)
 named = [f for f in ("--pvq", "--pvq-compact", "--no-pvq-compact", "--pvq-cap", "--band-width",
-                     "--erb-bands", "--shape-block", "--bitrate", "--budget") if f not in hp.stdout]
+                     "--erb-bands", "--shape-block", "--bitrate", "--budget", "--fold",
+                     "--no-fold", "--tns", "--tns-order", "--tns-gate") if f not in hp.stdout]
 check("the encoder's --help renders and names its fields",
       hp.returncode == 0 and not named,
       (hp.stderr.strip()[-160:] if hp.returncode else "")

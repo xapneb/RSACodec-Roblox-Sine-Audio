@@ -39,6 +39,7 @@ LAB = os.path.join(os.path.dirname(HERE), "rsc2_testing_lab")
 PY = sys.executable
 sys.path.insert(0, HERE)
 import rsc3_codec as r3
+import rsc3_stream as st
 
 FAILS = []
 
@@ -141,7 +142,9 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
     gain = hdr["gain"]
     fill = bool(flags & st.FILL_FLAG)
     shape = bool(flags & st.SHAPE_FLAG)
+    fold = bool(flags & st.FOLD_FLAG)
     pvq = bool(flags & st.PVQ_FLAG)
+    pvq_compact = bool(flags & st.PVQ_COMPACT_FLAG)
     # The shape width is a header field. Rebuilding the file at the function default
     # while the CLI wrote a different width makes a correct decoder look broken.
     sblock = st.shape_block(flags)
@@ -194,37 +197,59 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
     As = [r3.amplitude(r3.analyse(x[:, c], n2)[0], n2) for c in range(nch_x)]
     ms = bool(flags & st.MS_FLAG)
     mask = None
+    ms_kw = {"edges": edges, "widths": W} if erb else {}
     if ms:
         if nch_x != 2:
             FAILS.append(f"{label}@{kbps}: mid/side flag on {nch_x} channels")
         else:
-            mask = enc.ms_mask(As[0], As[1], width)
+            mask = enc.ms_mask(As[0], As[1], width, **ms_kw)
             if not np.any(mask):
                 FAILS.append(f"{label}@{kbps}: mid/side flag set with an empty mask")
                 mask = None
             else:
-                As[0], As[1] = st.ms_rotate(As[0], As[1], mask, width)
+                As[0], As[1] = st.ms_rotate(As[0], As[1], mask, width, **ms_kw)
+    # The prediction filter is decided the same way `main()` decides it: on the spectra the file
+    # actually stores (so after the mid/side rotation), per channel, and read once. The header flag
+    # is what says whether to fit at all, which keeps this gate honest about the one case where the
+    # encoder turns the feature back off itself - a file whose frames all fail their own gate -
+    # because then there is no field to read and the old decode is what this file needs.
+    tns = bool(flags & st.TNS_FLAG)
+    tns_all = [None] * nch_x
+    enc_thr = [None] * nch_x
+    if tns:
+        tns_order = min(st.tns_order(n2), r3.TNS_ORDER)
+        for c in range(nch_x):
+            Adb_c = 20.0 * np.log10(np.maximum(np.abs(As[c]), 1e-30))
+            th_c = r3.threshold_dbfs(Adb_c, sr, As[c].shape[1], psycho=psycho)
+            k_c, th_on, _hot = enc.tns_prepare(As[c], Adb_c, th_c, sr, order=tns_order)
+            tns_all[c] = k_c
+            if th_on is not None:
+                enc_thr[c] = th_on
     recons, decs = [], []
     got_mask = None
     for c in range(nch_x):
-        p, rc = enc.encode_channel(As[c], sr, budget, psycho=psycho, fill=fill, mode=mode,
-                                   shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
-                                   pvq_refine=refine,
-                                   ms=(mask if ms and c == 0 else None))
+        p, rc = enc.encode_channel(As[c], sr, budget, psycho=psycho, want_cost=False, fill=fill,
+                                   mode=mode, shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
+                                   pvq_compact=pvq_compact, pvq_refine=refine, fold=fold,
+                                   ms=(mask if ms and c == 0 else None),
+                                   **({"A_db": 20.0 * np.log10(np.maximum(np.abs(As[c]), 1e-30)),
+                                       "thr": enc_thr[c], "tns": tns_all[c]} if tns else {}))
         if ms and c == 0:
             X, got_mask = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill,
                                              shape=shape, sr=sr, pvq=pvq, ms=True, sblock=sblock,
-                                             edges=edges, W=W)
+                                             pvq_compact=pvq_compact, edges=edges, W=W, fold=fold,
+                                             tns=tns)
         else:
             X = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill, shape=shape,
-                                   sr=sr, pvq=pvq, sblock=sblock, edges=edges, W=W)
+                                   sr=sr, pvq=pvq, sblock=sblock, pvq_compact=pvq_compact,
+                                   edges=edges, W=W, fold=fold, tns=tns)
         recons.append(rc)
         decs.append(X)
     if mask is not None and got_mask is not None:
         if got_mask.shape != mask.shape or not np.array_equal(got_mask, mask):
             FAILS.append(f"{label}@{kbps}: mid/side mask did not survive the payload")
-        recons[0], recons[1] = st.ms_unrotate(recons[0], recons[1], mask, width)
-        decs[0], decs[1] = st.ms_unrotate(decs[0], decs[1], got_mask, width)
+        recons[0], recons[1] = st.ms_unrotate(recons[0], recons[1], mask, width, **ms_kw)
+        decs[0], decs[1] = st.ms_unrotate(decs[0], decs[1], got_mask, width, **ms_kw)
     enc_stack, q_stack = [], []
     for c in range(nch_x):
         y_enc = r3.synthesise(recons[c] * (n2 / 4.0), n2, n_samp)
@@ -382,12 +407,37 @@ except Exception as e:
 # version of the same one.
 for src, name in FIXTURES:
     try:
-        one(src, 10, extra=("--no-fill-shape",), tag="-noshape", name=name)
+        # --no-fold so the SHAPE_FLAG-clear geometry is actually exercised; fold forces the
+        # shape field on because it is the per-band level field folding scales to.
+        one(src, 10, extra=("--no-fill-shape", "--no-fold"), tag="-noshape", name=name)
     except Exception as e:
         FAILS.append(f"{name}@10 noshape: {e}")
         print(f"  {name}  target 10 noshape   *** {str(e)[:200]}")
 try:
-    one(FIXTURES[0][0], 10, extra=("--no-fill",), tag="-nofill", name=FIXTURES[0][1])
+    one(FIXTURES[0][0], 24, extra=("--no-fill-shape",), tag="-noshape-fold",
+        name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 noshape-fold: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 noshape-fold   *** {str(e)[:200]}")
+# Band folding is the shipped reconstruction when the flag is set, so the default arms above
+# exercise FOLD_FLAG on. This asks for the flag CLEAR, which is the noise path every file written
+# before FOLD_FLAG existed still has to take.
+try:
+    one(FIXTURES[0][0], 10, extra=("--no-fold",), tag="-nofold", name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@10 nofold: {e}")
+    print(f"  {FIXTURES[0][1]}  target 10 nofold   *** {str(e)[:200]}")
+# Fold with no noise fill: the level field stays for the fold's amplitude correction while no
+# noise is drawn. This is the flag combination that used to be rejected.
+try:
+    one(FIXTURES[0][0], 10, extra=("--no-fill",), tag="-nofill-fold",
+        name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@10 nofill-fold: {e}")
+    print(f"  {FIXTURES[0][1]}  target 10 nofill-fold   *** {str(e)[:200]}")
+try:
+    one(FIXTURES[0][0], 10, extra=("--no-fill", "--no-fold"), tag="-nofill",
+        name=FIXTURES[0][1])
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@10 nofill: {e}")
     print(f"  {FIXTURES[0][1]}  target 10 nofill   *** {str(e)[:200]}")
@@ -419,6 +469,16 @@ try:
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 erb: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 erb   *** {str(e)[:200]}")
+
+# Mid/side on the ragged grid: 38 ERB bands make ten groups of four with a two-band tail. This
+# arm is the end-to-end check that the encoder's mask, the stream's ceil group count, and the
+# decoder's ragged unrotate all agree about the partial last group.
+try:
+    one(FIXTURES[0][0], 24, extra=("--erb-bands", "--ms"), tag="-erb-ms",
+        name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 erb+ms: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 erb+ms   *** {str(e)[:200]}")
 
 # The pyramid on the ragged grid is the pair that was rejected last time, and it is the one
 # place where both sides must agree on the bin count without being told. This arm is the only
@@ -489,6 +549,49 @@ for extra, tag in (((), "-pvq"), (("--no-pvq-compact",), "-pvqold")):
         except Exception as e:
             FAILS.append(f"{FIXTURES[0][1]}@{br} {tag}: {e}")
             print(f"  {FIXTURES[0][1]}  target {br} {tag}   *** {str(e)[:200]}")
+
+# The prediction filter is the only flag in this grammar that changes samples rather than fields, so
+# it gets its own trip through the two CLIs, and both halves of the claim get read: with the flag on,
+# the decoder still rebuilds what the encoder reconstructed, through the coefficient field and the
+# inverse filter; with it off, the file must carry nothing the decoder has to guess about. `--tns`
+# is off by default, which is why the default arms above prove nothing about it either way.
+for br in (128, 24):
+    try:
+        one(FIXTURES[0][0], br, extra=("--tns",), tag="-tns", name=FIXTURES[0][1])
+    except Exception as e:
+        FAILS.append(f"{FIXTURES[0][1]}@{br} tns: {e}")
+        print(f"  {FIXTURES[0][1]}  target {br} tns   *** {str(e)[:200]}")
+
+# And the flag itself, off the file rather than off the console: what the header says about the
+# prediction filter has to agree with what the encoder says it did. `--tns` is a request, not a
+# command - a file where no frame can pay for its filter turns it back off - and the reader only
+# gets the flag, so the two statements have to match. The repeat run is the byte-identity half: the
+# same encoder with the feature off must produce the same file twice, which is what "old files decode
+# as made" is resting on for a feature that has not shipped yet.
+try:
+    src = FIXTURES[0][0]
+    out_off = run(os.path.join(".", "rsc3_encode.py"), lab(src), "-o", "_rt_tns_clear.rsc3",
+                  "--bitrate", "24")
+    out_on = run(os.path.join(".", "rsc3_encode.py"), lab(src), "-o", "_rt_tns_set.rsc3",
+                 "--bitrate", "24", "--tns")
+    run(os.path.join(".", "rsc3_encode.py"), lab(src), "-o", "_rt_tns_again.rsc3",
+        "--bitrate", "24")
+    h_on = st.unpack_header(open("_rt_tns_set.rsc3", "rb").read(64))
+    h_off = st.unpack_header(open("_rt_tns_clear.rsc3", "rb").read(64))
+    same_bytes = (open("_rt_tns_clear.rsc3", "rb").read() == open("_rt_tns_again.rsc3", "rb").read())
+    says = "frequency-axis prediction on" in out_on
+    flag_on = bool(h_on["flags"] & st.TNS_FLAG)
+    if says == flag_on and not (h_off["flags"] & st.TNS_FLAG) and same_bytes:
+        print(f"  {FIXTURES[0][1]}  prediction flag: encoder says {says}, header says {flag_on},"
+              f" flag-clear run is flag-clear and byte-identical on repeat")
+    else:
+        FAILS.append(f"{FIXTURES[0][1]}@24 tns flag: encoder says {says}, header says {flag_on}, "
+                     f"clear-flag={not (h_off['flags'] & st.TNS_FLAG)}, "
+                     f"repeat identical={same_bytes}")
+        print(f"  {FIXTURES[0][1]}  prediction flag   *** encoder={says} header={flag_on}")
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 tns flag: {e}")
+    print(f"  {FIXTURES[0][1]}  prediction flag   *** {str(e)[:200]}")
 
 for f in os.listdir(HERE):
     if f.startswith("_rt_"):

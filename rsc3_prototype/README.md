@@ -36,6 +36,9 @@ _fill_verify.py         four fill arms through both CLIs: rate, ES, legality, en
 _shape_aud.py           the same four arms scored by every ruler, with a loudness control
 _shape_rate.py          what the shape field costs, counted by walking the shipped reader
 _listen_fill.py         cuts the A/B clips the listening decision still needs
+_tns_probe.py           rate-matched sweep of prediction-filter arms, scored by EAR
+_tns_gate.py            which frame gate the filter ships with, measured per fixture
+_tns_ab.py              the listening pairs for the shipped prediction configuration
 ```
 
 Two of these auditors shipped with the same 60 dB unit error and both are marked where they are
@@ -58,7 +61,7 @@ comparison this repo is allowed to publish.
 | | |
 |---|---|
 | Transform | analysis and synthesis exact to ~1e-15 (`transform_check.py`), fold-validated against the ISO kernel, one complex FFT per block, so it is portable to Luau |
-| Scalefactor grid | uniform bands spanning 0-24 kHz with nothing cut off. The width is per file and lives in the header: `--band-width auto` picks **64 bins** up to 853 b/f and **32 bins** above it, so at the 4096-sample block these fixtures encode at, a 10 kbit/s file gets 32 bands and a 128 kbit/s file gets 64. A 10 kbit/s file and a 128 kbit/s file of the same clip do not share a grid |
+| Scalefactor grid | uniform bands spanning 0-24 kHz with nothing cut off, or an ERB-rate grid behind `--erb-bands`. The width is per file and lives in the header: `--band-width auto` picks **64 bins** up to 853 b/f and **32 bins** above it, so at the 4096-sample block these fixtures encode at, a 10 kbit/s file gets 32 bands and a 128 kbit/s file gets 64. A 10 kbit/s file and a 128 kbit/s file of the same clip do not share a grid |
 | Rate, low end | down to 1.2 kbit/s/ch, and there the container is the rate: at 16 b/f (5.5 kbit/s) 37% of the file is scale, counts and fill, and only 63% is mantissas |
 | Rate, working region | 10.4 kbit/s/ch at 40 b/f, 15.0 at 64, 25.1 at 128 |
 | Field cost | b/f at budgets 1 / 16 / 40 / 192: scale 6 / 14 / 21 / 59, counts 13 / 52 / 86 / 159, mantissas 21 / 149 / 304 / 1174, fill 12 / 22 / 32 / 60 |
@@ -202,9 +205,33 @@ trick that costs side info is charged **inside** the budget or the comparison do
   a pure tone used to eat 96% of its residual.
 - **Psychoacoustic gating is a win**, on every track tried, by the audible ledger, even
   where raw ES says the blind allocation wins. Level-match before trusting any listen.
-- **Upward band folding is dead.** Mirror alias is proportional to the loudest member of
-  each pair, and upward folding pairs the loudest bins (bass) with the emptiest (treble),
-  so the alias is always bass-loud. No per-frame energy correction fixes a shape error.
+- **Band folding replaces the noise fill in files that ask for it (`FOLD_FLAG`, header bit 10).**
+  The decoder takes the longest contiguous run of live bands below the crossover, whitens it per
+  source band (so the low band's envelope is not replayed), mirrors its contiguous MDCT magnitudes
+  upward as one reflected sequence, and gives each target bin a deterministic sign from the fill
+  hash of `(frame, target band, bin)`. Target gain comes from the same fill/shape level words the
+  noise arm uses, interpolated in dB between valid band centres so the gain is continuous across
+  band edges; dead bands below the crossover stay silent rather than being noise-filled.
+  Two failures of the earlier verbatim bin copy are fixed by that structure: copying the signed bins
+  replayed the low band's pitch/formant waveform into the high band, which was heard as an
+  aliasing-like "ahh" ghost, and scaling each target band independently put a step in the gain at
+  every band edge (measured mean 1.7-2.6 dB and 90th percentile 5-6.7 dB between adjacent target
+  bands), heard as crunch. The whitened magnitude texture keeps the HF spectral shape without the
+  coherent low-band waveform, and the continuous envelope removes the seams. Fold forces the shape
+  level field on even when `--no-fill-shape` is passed: with it off the only level is one safe run
+  word pinned by the quietest band in the run, which folds the dead high bands to silence. That
+  field draws no noise in fold mode. It reuses the fill and shape words and adds no field, so the
+  payload is byte-for-byte the noise arm (`_cat15hf`, `_soup15`, `hold`, `bike` at budget 256 all
+  payload-identical, header flags differing only in `FOLD_FLAG`); only reconstruction changes, which
+  is why old files with the bit clear still decode as noise. A/B listening pairs for the old and
+  new fold and the noise arm on `_cat15hf`, `_soup15` and `sneeze12` are in `listening/fold_fix/`
+  (same payload bytes across all three arms); the ear verdict on this version is still pending.
+  ES is not the HF arbiter and does not decide this. `--no-fold` writes the flag-clear stream; fold
+  is the encoder default independent of fill, so `--no-fill` still folds and keeps the level field
+  for the fold's amplitude correction while drawing no noise (`--no-fill --no-fold` is the old
+  silent stream). `test_roundtrip.py` covers the default fold-on arm, `--no-fold`, `--no-fill`
+  (fold on), `--no-fill --no-fold` (old silence), and `--no-fill-shape` with fold on, plus ERB and
+  PVQ combinations, byte for byte through both CLIs.
 - **Run-based noise fill is in the format, and it is levelled by the mask.** Where a band
   is fully zeroed the decoder knows it (`b == 0`), so the only thing left to transmit is how
   loud the replacement is. One level word and one slope per contiguous run of dead bands costs
@@ -609,8 +636,8 @@ trick that costs side info is charged **inside** the budget or the comparison do
   and the check that ran instead is the worktree diff.
 
   What the geometry buys was re-measured end to end through both CLIs, rate-matched by file bytes,
-  on raw bins with no fill, no shape and no mid/side. No-MS is what makes this a band comparison:
-  `--erb-bands` turns MS off, so with MS on the arms measure a stereo trick against a geometry.
+  on raw bins with no fill, no shape and no mid/side. That table is a band-only comparison; the
+  ragged mid/side path was added later and is described below.
   Audible-error dB, higher better, the shipping 32-bin grid against ERB:
 
   | clip | rate | uniform32 | ERB | delta |
@@ -627,12 +654,16 @@ trick that costs side info is charged **inside** the budget or the comparison do
   these rows and ranks nothing, which is the flatness the ruler entry above describes.
   `_erb_ship_measure.py` re-runs exactly these numbers.
 
-  Not default, on purpose: `--erb-bands` cannot carry mid/side, the mask rotates bands by a fixed
-  reshape, and on correlated material MS is worth far more than the geometry. At shipping defaults
-  - fill and shape on - `cat15` at 24 kbit/s: uniform with MS scores 60.9 dB, ERB 46.8. Flat plus MS
-  stays the default, and the ERB grid is for mono or `--no-ms` streams. Making the mask rotate
-  ragged bands is the open item that would let this one take the default slot. Nothing here has
-  been listened to, and it asks to be listened to before anyone ships a Roblox stream on it.
+  **The ragged grid now carries mid/side.** `ms_mask`, `ms_rotate`, and `ms_unrotate` take the
+  file's `edges`/`widths` instead of assuming one width; `ms_mask` pools each band's own bins and
+  the stream encodes `ceil(nbands / MS_GROUP)` groups, so the final group may be short (38 ERB
+  bands -> ten groups, tail two bands, 12 mask bits). `_ms_fold`/`read_ms` accept that partial tail,
+  the decoder derives the same geometry from `ERB_FLAG`, and `test_stream.py` covers the ragged
+  mask, the partial group, and rotate/unrotate; `test_roundtrip.py` adds an `--erb-bands --ms`
+  end-to-end arm through both CLIs. The geometry is still opt-in: the earlier table was measured
+  without mid/side, and it has not been listened to against flat+MS on the same material, so
+  flat+MS stays the default and the ERB grid is available with or without `--ms` while ears
+  decide. Nothing here has been listened to by a human yet.
 
    One thing worth knowing before anyone reaches for the geometry's own dial. The bands stop growing
    at `ERB_MAXW = 64` bins, which is `BAND_MAX = st._PVQ_N`, so the layout is ERB-shaped to about
@@ -680,50 +711,46 @@ trick that costs side info is charged **inside** the budget or the comparison do
   shape of a local search whose error reshuffles across the mask on noise-like material. The
   encoder gets slower; the decoder never learns it happened.
 
-- **ERB-domain masking ships behind `--erb-mask`, opt-in, and the honest split is loud: it pays
-  on noise-like material and loses on tonal.** Per mask-band (1 ERB wide, `dz=1`, separate from
-  the coding grid) the model computes excitation, spreads it asymmetrically (10 dB/ERB upward,
-  25 down, Glasberg-Moore), and offsets tonal bands +3 dB and noisy bands -3 dB by spectral
-  flatness of the band itself. Its threshold is that excitation alone, with no absolute threshold
-  under it; the entry below says what used to be there and what taking it out is worth. Nothing
-  reaches the decoder: decisions land in `b`, no header bit, and with the flag off every one of 12 configs
-  (both fixtures, budget and bitrate, flat and ERB, with and without pyramids) is byte-identical
-  to `1937fcb` - the accepted substitute for the `bench20.wav` this checkout lacks, same as the
-  `--erb-bands` entry. `test_roundtrip.py` carries a new `-pvq-mask` arm: a stream encoded under
-  the model, read by a decoder that was never told about it, decodes bit-identically.
+- **ERB-domain masking ships behind `--erb-mask`, opt-in, and the hybrid now wins on most
+  material instead of losing on tones.** The band model has no absolute floor: per mask band
+  (1 ERB wide, `dz=1`, separate from the coding grid) it computes excitation, spreads it
+  asymmetrically (10 dB/ERB upward, 25 down, Glasberg-Moore), and offsets tonal bands +3 dB and
+  noisy bands -3 dB by spectral flatness of the band itself. The pure band threshold lost on
+  tonal material because every band is a masker and closes its neighbours; the shipping
+  `--erb-mask` now takes the higher of that model and the bin mask shifted by
+  `MASK_HYBRID_BIN_DB = 6.0` (`max(mask_db_erb, mask_db + 6 dB)`, in `rsc3_codec.py`), so flat
+  noise keeps the band model while local peaks keep the bin model's maskers. The +6 dB is the
+  measured calibration of the bin threshold under that comparison, not a volume control: the
+  pure band model is still available as `mask_db_erb(..., blend_bin_db=None)` and `_mask_gate.py`
+  checks its kernel against a hand loop and checks the hybrid composition on every bin. Nothing
+  reaches the decoder: decisions land in `b`, no header bit, and with the flag off every one of
+  12 configs (both fixtures, budget and bitrate, flat and ERB, with and without pyramids) is
+  byte-identical to `1937fcb` - the accepted substitute for the `bench20.wav` this checkout
+  lacks, same as the `--erb-bands` entry. `test_roundtrip.py` carries a new `-pvq-mask` arm: a
+  stream encoded under the model, read by a decoder that was never told about it, decodes
+  bit-identically.
 
-  Audible-error dB, `--no-ms`, raw bins, rate-matched by file bytes (`_erb_mask_measure.py`):
+  Rate-matched scalar 24 kbit/s (1024 b/f), mono, ERB geometry, no fill/shape, EAR diagnostic
+  (lower better; the ear is the arbiter, not EAR):
 
-  | arm | `cat15` 24k | `soup15` 24k | 32k | 64k |
-  |---|--:|--:|--:|--:|
-  | uniform | 43.6 | 12.0 | 15.3 | 16.8 |
-  | uniform + mask | 40.1 (-3.5) | 11.5 | 14.5 | 21.6* |
-  | ERB | 46.8 | 12.3 | 14.9 | 20.7 |
-  | ERB + mask | 36.1 (-10.7) | 12.3 | 14.6 | 19.8* |
+  | mask | `cat15` | `soup15` | `cat15hf` |
+  |---|--:|--:|--:|
+  | bin | 0.366 | 6.950 | 8.249 |
+  | pure band | 0.409 | 7.196 | 8.117 |
+  | hybrid `max(band, bin+6 dB)` | **0.128** | **6.036** | **8.025** |
 
-  \* the soup 64k mask rows underspent their target (the search saturated, below); they score
-  high partly by writing fewer bytes, which is why they appear in the as-reported section and
-  not in any delta column.
+  On ten 15 s excerpts at the same rate the hybrid improves 8 of 10 against bin (for example
+  `cat15` x0.35, `soup15` x0.87, `cat` x0.95, `no` x0.93, `soup` x0.87); `pix` (x1.03) and
+  `sneeze` (x1.01) are the two small regressions to listen for. Listening A/B files are in the
+  gitignored `listening/mask_*` (bin vs hybrid on `_cat15`, `_soup15`, `_cat15hf`); they have not
+  been listened to by a human yet. Why the pure band model loses on tones is measured rather than
+  guessed (`_probe_thr.py`, `_probe_floor.py`): it lifts the median threshold +57.6 dB over the
+  bin model and closes 84% of bands against 24%; every band masking every other band closes quiet
+  neighbours the bin model would still buy, which is why the hybrid keeps the local bin maskers.
 
-  Plus the cells the rate search could not match, reported as they are: `soup15` 64k pyramid,
-  uniform+mask scored 23.3 at 107.6 kbit/s against 21.8 at 126.2 - more quality for 15% fewer
-  bytes, and that only happened because the arm underspent its target. The search saturates
-  (`budget 32768` on those rows) whenever thresholds crowd levels: extra planes buy nothing, so
-  the arm cannot reach 64 kbit/s per channel at all. Where the mask wins fairly, it wins in exactly
-  that shape - equal or better quality under-spent: `soup15` 32k, flat+pyramid 17.4 against 16.4
-  for 3% fewer bytes, ERB+pyramid 17.5 against 16.9.
-
-  Why it loses on tones, measured rather than guessed (`_probe_thr.py`, `_probe_floor.py`): the
-  band model lifts the median threshold +57.6 dB over the bin model and closes 84% of bands
-  against the bin model's 24%. Half of that was the floor this file used to carry - lifting it
-  120 dB recovered ~4 dB - but a 10x weaker scale recovered only 0.8 dB, and `scale .05` with the
-  floor off was *still* 5 dB down. The loss lives in the spread, not in strength or the floor: every band is
-  a masker, so on tonal frames the skirts of the loud bands close neighbours the bin model would
-  still buy. Calibrating scale is not the fix the sweep rules it out; an excitation shape that
-  spares near-maskers would be, and nobody has made that pay yet.
-
-  Not default, on purpose, and not listened to. Under shipping defaults (flat + MS) nothing has
-  moved: the flag-off byte check proves the old files are the old files.
+  Not default, on purpose: the flag-off byte check proves the old bin files are the old files,
+  and the two small regressions above ask for ears before this moves the default. Under shipping
+  defaults (flat + MS) nothing has moved.
 
   One dial loosens this model, read from a module constant like `--temporal-mask` and off by
   default: `--erb-open DB` caps any band's threshold at `band_power − DB`, so a band with signal
@@ -1083,6 +1110,73 @@ trick that costs side info is charged **inside** the budget or the comparison do
      Live 12-18 kHz content is now worth protecting; cheaper description of dead bands is separate
      and still open.
 
+- **Frequency-axis prediction ships behind `--tns`, off, and it is worth a few tenths of a dB where
+  there is something to predict.** `tns_analysis` fits a low-order all-pole filter to the *decodable*
+  envelope of a frame and writes its reflection coefficients, so the decoder runs the inverse
+  (`lpc_inverse`, JIT) on bins it already has, and the encoder's noise gets a spectrum instead of a
+  floor. The decoder calls that inverse one frame at a time, and an earlier `>= 4096` size gate sent
+  every 2048-bin frame down the pure-Python fallback at ~5 ms per frame; removing the gate puts the
+  per-frame path on the JIT (`_cat15hf`, 15 s stereo, budget 256: decode 11.4 -> 1.07 s, encode
+  4.70 -> 2.01 s, payload and decoded wav byte-identical). The response is applied per band before the threshold shift is folded in, which is the same
+  "the ceiling is restated per band" the mask already does, and the side info is priced inside the
+  budget by the rate model, so the drift check is what says what it costs. Measured through both CLIs
+  on 15 s stereo clips, rate-matched to the byte against the flag-off arm, scored by EAR (negative is
+  better), at 30 dB margin which is what ships:
+
+  | fixture | EAR | side info | frames filtered | what it says |
+  |---|---:|---:|---:|---|
+  | `_soup15` | -0.82 | 10.0 b/f | 78% | the case the feature is for |
+  | `hold` | -0.72 | 9.3 b/f | 75% | the case for sustained material |
+  | `_cat15hf` | -0.16 | 9.1 b/f | 73% | mostly 12-18 kHz, which a listener said to protect |
+  | `bike` | -0.01 | 11.1 b/f | 95% | filters almost everything and buys nothing |
+  | `_cat15` | +0.01 | 5.4 b/f | 44% | a tone in a quiet room is already flat |
+
+  Two things that table says which the metric-only version of this did not. The rate is matched here,
+  so no cell is a rate advantage wearing a quality hat: `bike` pays 11.1 b/f for a filter that does
+  nothing for it, which is the shape of the risk if this is ever defaulted on. And `_soup15`'s EAR
+  gain arrives while its ES goes *down* (16.75 → 14.79 dB), because the filter moves error rather than
+  removing it, and ES charges for movement.
+
+  **The two columns come from two different runs, and they do not have to agree.** EAR is measured by
+  `_tns_gate.py`, which is mono and runs with no mid/side; the frames-filtered and side-info columns
+  are the shipping stereo CLI. The gate is a function of the mask and mid/side changes the mask, so the
+  same fixture reads 83-97% of frames filtered in one and 44-78% in the other. Not a contradiction, not
+  a reason to trust either one more, but no EAR number here was measured on the same file as the
+  percentage sitting next to it.
+
+  **At the shipped margin the frame gate is inert, and that is the measurement, not an opinion.** A
+  frame gets a filter only when the biggest lift a band wants exceeds the least-protected bin in that
+  band by `TNS_BAND_MARGIN_DB`, and it reads lift against masking either band-relative (`band`, the
+  default) or bin-relative (`bin`). Rate-matched on all five fixtures, `band m30`, `bin m30` and *no
+  gate* are the same file, byte for byte. Loosening it is what cost gain: at 12 dB the rule rejected
+  frames that paid and gave part of the gain back (-0.46 instead of -0.82 on `_soup15`). So the gate
+  is a guard rail for material outside this set and not a rate saving, and no claim about it should
+  mention bytes. `bike` is the fixture that makes it worth keeping: 95% of its frames filtered, EAR
+  unmoved, worst bin 16.4 to 16.2 dB - the filter spends there and changes nothing audible, and the
+  gate as measured does not stop it.
+
+  **What is not settled is whether it is worth a listener's time.** The metric says a few fixtures
+  move and the rest do not, which is exactly where a metric opinion is not a decision. The pairs are
+  in `listening/`, written by both CLIs (`_tns_ab.py` encodes and decodes a 15 s stereo clip per arm,
+  bracket-searching the second arm's budget against the first arm's byte count and printing the
+  residual, so a pair that did not converge says so instead of hiding it), so the percentage the
+  encoder prints is the percentage being listened to - the first version of that script encoded mono
+  with mid/side off, and its gate reported 91% of `_soup15` against the shipped path's 78%. Until one
+  of these is listened to this entry describes a shipping configuration and not a verdict.
+
+  Verification is split, because the two claims need different instruments. The syntax is covered:
+  field round-trip across orders 1/2/8 with padded columns and off-frame coverage, estimator == writer
+  over a stack, the stack inverse with ragged padding, the response against a brute-force DFT to
+  1.8e-15 dB, and the frame gate keeping what its mask can pay for (`test_stream.py`). The decode path
+  is covered on real audio: `_soup15`, `_cat15hf`, `cat15` and `hold`, both CLIs, the harness's own
+  "wav is the rounded reconstruction" invariant, with and without the filter, zero failures. Old files
+  decode as made - a file written by the previous encoder reads to a byte-identical wav through the new
+  decoder on all three fixtures tested. What this checkout cannot say is the stronger version of that
+  sentence: `main` also carries uncommitted work that is not about prediction (the fold floor, the MS
+  band-use grid), and its flag-off bytes differ from the last commit, so "flag-off files are
+  byte-identical" is only measured as far as the new code being unreachable when the header bit is
+  clear - which the decode cross-check does prove.
+
 ## Speed
 
 The encoder is the slow part, and the profile was not where I expected. Analysis is ~60x
@@ -1147,6 +1241,26 @@ because an allocation that changes is a different codec and not a faster one:
   pyramid band transmits no mantissas: there is no rounding for it to touch, and the sparsity there
   is the representation rather than a decision. That last part is the reason it was removed rather
   than left on a dial, and it is also where the remaining birdies live.
+
+- **Pyramid depth is bought with actual codebook bits, not equal-priced planes, and the cap is the
+  shape's saturation.** `_pvq_band_bits` in `rsc3_encode.py` runs the auction in bits spent:
+  each band's next depth step costs the delta of `st._model_cost_table` for that width and field
+  type, and is priced by the same auditory-filter share as the scalar rank
+  (`level - ear_filter_share_db - 6.02 * (b - 1)`). It stops when the actual model bits reach the
+  frame budget and caps each band at the first depth where `pvq_k_for_depth` reaches `PVQ_K_MAX`
+  (past that the cost table charges a gain bit while the shape is frozen). Encoder-side only:
+  same grammar, same header, same decoder; `--pvq` no longer calls `r3.waterfill_select`. Because
+  the cost table is field-specific, `--pvq-compact` now changes what fits the same byte budget as
+  well as what is written; `test_roundtrip.py` reads `PVQ_COMPACT_FLAG` from the header so its
+  in-process re-encode matches the CLI. Rate-matched 24 kbit/s mono (1024 b/f), ERB geometry +
+  hybrid ERB mask, old vs new allocator, EAR ratio new/old lower better (diagnostic, not the
+  arbiter): `cat15` 0.893, `soup15` 0.933, `cat15hf` 0.962, `bike` 0.992, `cat` 0.966, `lan`
+  0.962, `no` 0.967, `pix` 1.000, `sneeze` 0.998, `soup` 0.943 (all <= 1.00). On the flat
+  32-bin grid with the bin mask 9 of 10 are <= 1.00; `cat15` 1.035 is the one small regression.
+  Listening A/B files are in the gitignored `listening/pvq_*` (old/new on `_cat15`, `_soup15`,
+  `_cat15hf`, rate-matched by file bytes within about 2%); they have not been listened to by a
+  human yet. `perf_check.py` still cannot run here: this checkout lacks `bench20.wav` and
+  `moz.wav`.
 
 - **The pyramid field was paying the decoder to be told two numbers it can derive, and it does not
   any more.** Header flag bit 7 (`PVQ_COMPACT_FLAG`), on by default with `--pvq`, off with

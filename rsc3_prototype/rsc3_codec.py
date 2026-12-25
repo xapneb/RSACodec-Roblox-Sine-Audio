@@ -431,6 +431,21 @@ _MASK_EDGES_CACHE = {}
 # so setting nothing changes no byte and no decision.
 ERB_OPEN_DB = None
 
+# The band mask is the better shape on noise and loses on tonal material because every band
+# masks every other one; the bin mask keeps local peaks only and misses flat noise. Taking the
+# higher threshold of the two lets each keep what it sees. The +6 dB is the measured calibration
+# of the bin model's own threshold under that comparison, not a volume control: with the masks
+# unshifted the blend gains half the final improvement, and at +3 it gives up roughly a third.
+# Rate-matched scalar 24 kbit/s (1024 b/f), mono, ERB geometry, no fill/shape, EAR lower better:
+#   shift 0:  cat 0.239  soup 6.663  hf 8.246
+#   shift 3:  cat 0.166  soup 6.345  hf 8.206
+#   shift 6:  cat 0.128  soup 6.036  hf 8.025   (bin alone: 0.366 / 6.950 / 8.249)
+# Shift 9 starts losing cat/soup and only helps the HF-only fixture, so 6 is the crossing point.
+# Pure band (blend_bin_db=None) is 0.409 / 7.196 / 8.117, so the hybrid is not just a threshold
+# shift. On ten 15 s excerpts from the in-checkout fixtures at the same rate, +6 improves 8 of 10
+# against bin; `pix` (1.03x) and `sneeze` (1.01x) are the two small regressions to listen for.
+MASK_HYBRID_BIN_DB = 6.0
+
 
 # ------------------------------------------------------- mask shape dials
 # Three questions about the SHAPE of the masking curve rather than its strength: does the skirt
@@ -490,7 +505,8 @@ MASK_TONE_FLOOR = 1e-3
 
 
 def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
-                tone_db=3.0, noise_db=3.0, dz=_MASK_DZ, open_db=None):
+                tone_db=3.0, noise_db=3.0, dz=_MASK_DZ, open_db=None,
+                blend_bin_db=None):
     """
     Simultaneous-masking threshold in the ERB band domain instead of the bin domain.
 
@@ -518,6 +534,11 @@ def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
     how this spends by signal-to-masker ratio without a new allocator. `scale` is the same
     masking efficiency the bin model calibrated (15%), so the two arms differ in domain and
     not in strength.
+
+    `blend_bin_db`, when set, returns the higher of this band threshold and `mask_db` shifted by
+    that many dB. The shipping `--erb-mask` path uses `MASK_HYBRID_BIN_DB` so flat noise keeps the
+    band model while tonal peaks keep the bin model's local maskers; `blend_bin_db=None` is the
+    pure band model, kept for comparison and for the gate that checks its kernel.
     """
     edges = _mask_band_edges(n_coefs, sr, dz)
     X2 = np.atleast_2d(Xdb)
@@ -576,13 +597,20 @@ def mask_db_erb(Xdb, sr, n_coefs, spread_up=10.0, spread_down=25.0, scale=0.15,
         # way the dial goes is the measurement, and it is signed. The guard keeps the dial-off path
         # on exactly the shipped arithmetic.
         exc_db = exc_db + PROBE_FLAT_DB * tau
-    if open_db is not None:
-        # A band keeps its ladder: its threshold may rise, but never past `pwr_db - open_db`,
-        # so there is always a step of room left to buy in a band that has signal in it.
-        exc_db = np.minimum(exc_db, pwr_db - open_db)
     out = np.empty(X2.shape, np.float64)
     for j in range(len(lo)):
         out[:, lo[j]:hi[j]] = exc_db[:, j:j + 1]
+    if blend_bin_db is not None:
+        bin_mask = mask_db(X2, sr, n_coefs, spread_up=spread_up, spread_down=spread_down,
+                           scale=scale)
+        out = np.maximum(out, np.atleast_2d(bin_mask) + float(blend_bin_db))
+    if open_db is not None:
+        # A band keeps its ladder: its threshold may rise, but never past `pwr_db - open_db`,
+        # so there is always a step of room left to buy in a band that has signal in it. The cap
+        # is applied after the blend so a bin-model masker cannot climb over the ladder either.
+        cap = pwr_db - open_db
+        for j in range(len(lo)):
+            out[:, lo[j]:hi[j]] = np.minimum(out[:, lo[j]:hi[j]], cap[:, j:j + 1])
     return out[0] if was1d else out
 
 
@@ -594,10 +622,11 @@ def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, **kw):
 
     psycho=False is the blind arm: the same flat floor and no frequency masking, so allocation
     follows level alone. psycho=True is the shipping bin-domain mask and writes the same bits it
-    always wrote. psycho="erb" runs the band-domain model, `mask_db_erb`, over no floor at all:
-    it is the only mode whose threshold is the mask alone, so a band is closed because a louder
-    band is near it and never because of a loudness scale, and the only dial that loosens it is
-    `--erb-open`. The name is what says which mask reached the file.
+    always wrote. psycho="erb" runs the band-domain model, `mask_db_erb`, blended with the bin
+    mask shifted by `MASK_HYBRID_BIN_DB`, over no absolute floor: a band is closed because a
+    louder masker is near it and never because of a loudness scale, and the dials that loosen it
+    are `--erb-open` / `blend_bin_db`. The name is what says which mask reached the file; the
+    band kernel alone is still `mask_db_erb(..., blend_bin_db=None)`.
     """
     if n_coefs is None:
         n_coefs = A_db.shape[-1]
@@ -605,7 +634,12 @@ def threshold_dbfs(A_db, sr, n_coefs=None, psycho=True, **kw):
     floor = np.full(n_coefs, QUIET_FLOOR_DBFS)
     if not psycho:
         return np.broadcast_to(floor, A_db.shape).copy() if A_db.ndim > 1 else floor.copy()
-    m = mask_db_erb(A_db, sr, n_coefs, **kw) if erb else mask_db(A_db, sr, n_coefs, **kw)
+    if erb:
+        kw = dict(kw)
+        kw.setdefault("blend_bin_db", MASK_HYBRID_BIN_DB)
+        m = mask_db_erb(A_db, sr, n_coefs, **kw)
+    else:
+        m = mask_db(A_db, sr, n_coefs, **kw)
     m = np.atleast_2d(m) if A_db.ndim > 1 else m
     if A_db.ndim > 1 and TEMPORAL_MASK > 0.0:
         m = m - _attack_cut(A_db, TEMPORAL_MASK)[:, None]
@@ -940,3 +974,178 @@ def quantise(A, bits, edges=None):
     scale = _band_level_abs(A, edges)
     step = np.where(bits > 0, 2.0 ** (-bits).astype(float), 0.0) * scale
     return np.round(A / np.where(step > 0, step, 1.0)) * step * (bits > 0)
+
+
+# ---------------------------------------------------- temporal noise shaping
+# The fit only, which is to say the encoder's half. `rsc3_stream` carries what both sides run.
+#
+# What is fitted is a prediction of this frame's spectral *envelope* along frequency, and what the
+# encoder wants out of it is one thing and one thing only: a filter whose inverse pushes the
+# quantisation error under the peaks the mask is already hiding. That is why the analysis reads
+# magnitudes and not the signed coefficients. A linear prediction of the signed spectrum spends
+# most of its order on the sign changes and the noise floor, which is a response that shapes
+# nothing anybody hears; the envelope is the part of the block the ear has a use for.
+
+TNS_PRED_GAIN_DB = 0.0
+# Enable a frame only when the fit buys at least this much. On this geometry the honest value is
+# zero, and the reason is worth putting in writing rather than discovering from the diff: on signed
+# coefficients at two taps the prediction gain is a fraction of a decibel on ordinary material, so
+# any gate high enough to read as a transient gate is a gate that switches the feature off. Ten
+# fixtures, measured: a 6 dB gate left between 0 and 20 percent of frames filtered and gave back
+# most of the win, and a 0 dB gate filtered 75 to 98 percent of them and measured better on six of
+# ten. What protects a transient is therefore not this number, it is the band-depth rule below,
+# because a smeared block is a block whose mask is shallow, and a shallow mask cannot pay for a lift.
+TNS_REF_CAP = 0.98
+# Largest |k| worth carrying. Past this the quantised grid is closer to the edge of stability than
+# to anything a block can explain, and the inverse filter's gain is what the frame would be
+# gambling with.
+TNS_TAPER = 0.0
+# Raised-cosine taper on both ends of the block before the fit. Zero, because the fit is on the
+# signed coefficients, whose own window is the analysis window already: taping a taper onto a
+# sequence that is already windowed changes the correlation the taps are fitted to and buys nothing,
+# and it measured that way (the same fit with 0.08 of taper came back with a worse response for the
+# same gain). A taper is the right tool for an envelope fit, which is a different animal.
+TNS_ORDER = 2
+# Taps per frame. Two, not eight: at this block size two taps measured better than eight on every
+# fixture tried, and they cost a third of the side info. The longer filter's extra taps mostly find
+# the block's own reconstruction ripple, which is a correlation the decoder will reproduce whether
+# or not it is named, so eight taps pay for a description of something the codec already knows.
+TNS_MODE = "signed"
+# What is predicted. The signed coefficients, which is the formulation the standards use and the
+# only one here that measured a response that stayed flat enough to shape with: an envelope fit of
+# an MDCT magnitude chases the swings between tonal peaks and answers them with poles, which is a
+# resonator and not a shaper. The measurements were ±40 dB of response for the envelope fits and
+# single digits for this one.
+TNS_SMOOTH = 1
+# Bins of smoothing in front of the fit. One, meaning none, for the same reason: smoothing an
+# envelope is how you get a curve to fit, and there is no envelope fit here.
+TNS_MAX_BOOST_DB = 30.0
+# The flat ceiling, which is what the rule above falls back to when there is no threshold to read
+# (no psycho mask). Named in --help-adjacent terms nowhere; it is the shape a frame's gate takes
+# when the codec has nothing to compare the lift against.
+TNS_BAND_MARGIN_DB = 30.0
+# What the band's own masked depth is allowed to absorb. Zero is the strict reading: the inverse
+# filter may lift this frame's error by as much as the mask was already hiding, and no further. The
+# margin is in dB of *masking*, not of noise, and the two are not interchangeable: a band with 40 dB
+# of masking depth can pay for a 40 dB lift without a bin going audible, and a band with 3 dB of
+# depth cannot pay for 10 dB however quiet the file is.
+#
+# The measurement picked 30, and it is the same number the flat ceiling uses. Read rate-matched on
+# five fixtures at a fixed 1024 b/f (`_tns_gate.py`), the mask-relative rule and no rule at all
+# produced the same file everywhere except `hold`, and that one frame apart is what the margin is
+# buying: at 12 dB the rule starts saying no to frames that turn out to pay (-0.55 EAR on _soup15
+# against -1.03 for an unlimited fit, -0.06 on hold against -0.21), and at 30 it is quiet. So this
+# is free insurance, not a knob: on the material measured here nothing is ever gated, and the rule
+# is there for the case where a fit produces a response that has no business running in a mask that
+# thin. `band` and `bin` came back byte-identical on all five, which is why only the margin shows.
+#
+# It is also worth saying what this rule does NOT do: it never rejected the frame `bike` filters
+# whose worst bin went from 13.1 dB to 15.1 dB, at any margin, so it is not a guard against a worse
+# worst-case bin, it is a guard against an audible one.
+
+
+def tns_analysis(A, order, mode="mag", taper=TNS_TAPER, min_gain_db=TNS_PRED_GAIN_DB,
+                 cap=TNS_REF_CAP, max_boost_db=TNS_MAX_BOOST_DB, smooth=0):
+    """Per-frame reflection coefficients of a frequency-axis prediction, and what the fit bought.
+
+    `A` is this frame's coefficients in amplitude units, one row per frame. `mode` picks what is
+    predicted: "mag" is the envelope, the shape the ear uses; "db" predicts the log envelope,
+    which is flatter and so needs fewer taps for the same response. The fit is run per row with
+    Levinson-Durbin, which is a few thousand floating-point ops per frame, so the whole file's
+    analysis is a rounding error next to the encode.
+
+    The answer is `k`, the reflection (parcor) coefficients. That choice is not a taste: the
+    step-up recursion is stable exactly while |k| stays inside the unit circle, and it is the
+    sequence both sides expand into the same taps, so a coarse grid on `k` cannot make a decoder
+    diverge. A coarse grid on the taps themselves can.
+
+    Frames under `min_gain_db` of prediction gain come back all zeros, which every reader on this
+    side treats as "no filter", and which is how a transient frame is kept out of the shaping.
+    Returns (k, gain_db), with k of shape (nfr, order).
+    """
+    A = np.atleast_2d(np.asarray(A, np.float64))
+    nfr, nc = A.shape
+    order = int(order)
+    # "signed" is the formulation the standards actually use, and the reason to try it first is
+    # that it is the only one whose correlation is the thing shaping wants. A *magnitude* sequence
+    # is spiky by construction: between two tonal peaks the coefficients swing through the phase,
+    # so a low-order fit of magnitudes has to choose between a resonator and nothing, and a
+    # resonator is what the response measurements were reporting. The signed coefficients keep
+    # that correlation in the smooth envelope and push the spikes to where they belong, which is
+    # past the end of a short filter.
+    if mode == "db":
+        M = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
+        M = M - M.mean(axis=1, keepdims=True)
+    elif mode == "mag":
+        M = np.abs(A)
+    elif mode == "signed":
+        M = np.asarray(A, np.float64)
+    else:
+        raise ValueError(f"unknown TNS fit mode {mode!r}")
+    # Smoothing the envelope before fitting it is the part that decides whether the response is a
+    # curve or a comb. An MDCT magnitude is not an envelope: between the peaks the coefficients
+    # swing through the phase, so a fit that chases every wiggles a block's own reconstruction
+    # filter makes, and it makes it out of poles, which is the opposite of what a shaping filter is
+    # for. A geometric mean over `smooth` bins keeps what the ear resolves and drops what it does
+    # not, so the fit's poles land on the envelope's own slopes. It is a dial rather than a
+    # constant because the right width is a fraction of the block, and one width fits no rate.
+    # The average is normalised by the taps that actually overlapped the bin, and that detail is
+    # the whole difference between smoothing and an artefact: `same` convolve pads with zeros, so
+    # an unnormalised window carves a ramp into the first and last `smooth` bins that is not in the
+    # block at all. A linear prediction fits a ramp, gets a strong pole to do it, and the response
+    # it hands back is a resonator built out of the average's own edge. Measured that way once.
+    if smooth and smooth > 1:
+        w = int(smooth) | 1
+        half = w // 2
+        i = np.arange(nc)
+        cnt = (np.minimum(i + half + 1, nc) - np.maximum(i - half, 0)).astype(np.float64)
+        k = np.full(w, 1.0 / w)
+        if mode == "db":
+            M = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"), 1, M) / cnt
+        else:
+            Md = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"), 1,
+                                    np.log(np.maximum(M, 1e-30)))
+            M = np.exp(Md / cnt)
+    if taper:
+        n = max(2, int(round(nc * float(taper))))
+        ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(n) / n)
+        M = M * np.concatenate([ramp, np.ones(nc - 2 * n), ramp[::-1]])[None, :]
+
+    k = np.zeros((nfr, order), np.float64)
+    gain = np.zeros(nfr, np.float64)
+    # Linear, not circular: the lags must not wrap onto the block's own start, so the rows are
+    # padded past the correlation's own length before the periodogram.
+    nfft = 1 << int(nc + order + 1).bit_length()
+    P = np.fft.rfft(M, n=nfft, axis=1)
+    r = np.fft.irfft((P * np.conj(P)).real, n=nfft, axis=1)[:, :order + 1]
+    # A trace of white on the diagonal only. Levinson-Durbin is scale-free, so nothing here needs
+    # normalising; what it does need is a non-zero r[0], because a frame of pure silence is a
+    # frame this codec will meet, and NaNs in a filter are a filter the file carries forever.
+    r[:, 0] *= 1.0 + 1e-9
+    # `a` is the coefficient vector of the current order, and `den` the prediction-error power it
+    # leaves. Both are columns per frame. They are kept 1-D against each other on purpose: a
+    # (nfr,1) next to a (nfr,) is a (nfr,nfr) the moment it divides, and that is the shape of a bug
+    # rather than of a recursion.
+    #
+    # The increments come from `a` and not from `k`. `k` is what is carried and what the decoder
+    # expands, but the step-up is a statement about the filter of the previous order, so reading
+    # the parcor array here is a different recursion and a different response - one that has been
+    # written on purpose, because the two look alike and only one of them is right.
+    a = np.zeros((nfr, order))
+    den = r[:, 0].copy()
+    gain = np.zeros(nfr)
+    for i in range(1, order + 1):
+        acc = r[:, i].copy()
+        if i > 1:
+            acc += (a[:, :i - 1] * r[:, i - 1:0:-1]).sum(axis=1)
+        ki = np.clip(-acc / np.maximum(den, 1e-30), -cap, cap)
+        k[:, i - 1] = ki
+        if i > 1:
+            a[:, :i - 1] = a[:, :i - 1] + ki[:, None] * a[:, :i - 1][:, ::-1]
+        a[:, i - 1] = ki
+        den = den * np.maximum(1.0 - ki * ki, 1e-12)
+        gain = 10.0 * np.log10(np.maximum(r[:, 0], 1e-30) / np.maximum(den, 1e-30))
+    off = gain < float(min_gain_db)
+    k[off] = 0.0
+    gain[off] = 0.0
+    return k, gain
