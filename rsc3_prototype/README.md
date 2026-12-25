@@ -700,6 +700,32 @@ trick that costs side info is charged **inside** the budget or the comparison do
   through both CLIs; `test_stream.py` checks the group helpers against the stream's own grouping on
   both grids, ragged tail included. Nobody has listened to RDO against the heuristic yet.
 
+- **Cross-frame bit allocation is worth at most about +1 dB, and it needs no new syntax.** Two
+  separate claims, both measured. First the format question, because it decides the design: the
+  header's plane count is not read during reconstruction. Patching a real file's budget word from
+  343 to 3767, payload left byte-identical, decodes to identical samples - `read_frame` recovers
+  each band's depth from the frame's own counts, so per-frame plane counts are already legal and a
+  reservoir is an encoder change and not a header flag. Then the size of the prize, by
+  `_reservoir_model.py`, which runs the same auction `allocate` runs for depth, `frame_costs`'
+  mantissa law for bits (including the writer's rule that a zero-depth band is free) and the
+  quantiser's own error law, and compares one budget for the file against a budget per frame chosen
+  as the convex hull of each frame's (bits, error) points, spent by marginal utility:
+
+  | file | 24 kbit/s | 64 kbit/s |
+  |---|--:|--:|
+  | `_cat15hf` | +0.96 dB | +0.86 dB |
+  | `_soup15` | +1.22 dB | +0.05 dB |
+  | `_cat15` | +0.17 dB | 0.00 dB |
+
+  Read those as ceilings and not as wins, for three reasons that all cut the same way: the per-frame
+  arm is the convexified optimum with a perfect reservoir and no buffer model, the rate it spends is
+  mantissas only so the operating point sits about 15% deep of the shipping file, and the hull is
+  happy to hand zero planes to a frame the mask has closed, which is a thing nobody will want to
+  hear. At 64 kbit/s there is effectively nothing to win, which is what a flat rate-distortion curve
+  looks like from inside a waterfill. A Lagrange multiplier is the wrong tool for that curve for the
+  same reason it is wrong here: the points are quantised, so a frame jumps from spend everything to
+  spend nothing inside one value of it and the target is never landed.
+
 - **ERB now combines with `--pvq`, and the pyramid is where the ragged grid pays most.** A pyramid
   is bought in codebooks sized by the bins a pulse can sit in, so the flat grid's fixed width was
   the shape field's ceiling: a 6-bin band ranked in a 32-bin codebook pays index bits for 26 bins
