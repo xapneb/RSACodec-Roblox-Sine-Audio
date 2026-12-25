@@ -675,6 +675,31 @@ trick that costs side info is charged **inside** the budget or the comparison do
    today, which is what makes it one bit, and a different cap is not derivable - a file written under
    128 would decode against 64 without the header saying so.
 
+- **Mid/side is a decision, not a rule.** Which four-band groups rotate is picked by a
+  rate/distortion search over the encoder's own reconstruction and field bits, seeded from the old
+  quiet-band rule and improved by coordinate descent over groups (two sweeps, converging in one on
+  everything tried). The grammar is untouched, which is the point: a group is still one bit, still
+  written by `write_ms`, still priced by `_mask_bits`, and the decoder cannot tell whether the
+  choice was made by a rule or by a search. The objective is `D_MDCT + λ·bits` with
+  `lam_factor = 2.0`; under `--bitrate` the heuristic mask is priced once first, because the search
+  needs a budget to spend, and then the final mask is re-solved against that budget.
+
+  Through both CLIs on 15 s stereo files, gain-fitted ES, RDO first and the quiet-band rule second:
+
+  | file | 24 kbit/s | 64 kbit/s |
+  |---|--:|--:|
+  | `_soup15` | **16.71** / 16.26 | **17.58** / 17.01 |
+  | `_cat15` | **34.93** / 34.65 | **35.24** / 34.66 |
+  | `_cat15hf` | **13.66** / 13.11 | **20.67** / 20.22 |
+
+  Every cell moved in the right direction, +0.28 to +0.59 dB, and no cell had to be defended as
+  "within noise". What it costs is encoder wall time: 40 to 54 s per 15 s stereo file against 9 to
+  11 s, because each candidate mask reconstructs the frame to be scored. The decoder pays nothing,
+  which is the trade this codec takes - decoding is the side that ships. `--ms-heuristic` writes the
+  old rule, `--no-ms` writes the previous stereo bitstream, and `test_roundtrip.py` runs all three
+  through both CLIs; `test_stream.py` checks the group helpers against the stream's own grouping on
+  both grids, ragged tail included. Nobody has listened to RDO against the heuristic yet.
+
 - **ERB now combines with `--pvq`, and the pyramid is where the ragged grid pays most.** A pyramid
   is bought in codebooks sized by the bins a pulse can sit in, so the flat grid's fixed width was
   the shape field's ceiling: a 6-bin band ranked in a 32-bin codebook pays index bits for 26 bins

@@ -853,6 +853,22 @@ check("mid/side helpers preserve the flat reshape and invert on the ragged grid"
       and np.allclose(rr, Rms, rtol=0.0, atol=1e-12),
       "flat path bit-identical to the old reshape; ragged rotate -> unrotate to 1e-12")
 
+# The encoder's RDO search moves one decision per group, so the row it writes back has to repeat
+# that bit inside each group and collapse to the same decision on a ragged final group.
+import rsc3_encode as enc_ms
+ms_groups_flat = np.array([1, 0, 1], np.uint8)
+ms_row_flat = enc_ms._ms_row_from_groups(ms_groups_flat, 12, cur.MS_GROUP)
+ms_back_flat = enc_ms._ms_groups_from_row(ms_row_flat, 12, cur.MS_GROUP)
+ms_row_erb = enc_ms._ms_row_from_groups(ms_group_row, erb_nb, cur.MS_GROUP)
+ms_back_erb = enc_ms._ms_groups_from_row(ms_row_erb, erb_nb, cur.MS_GROUP)
+check("mid/side RDO group helpers match the stream's grouping, ragged tail included",
+      np.array_equal(ms_back_flat, ms_groups_flat)
+      and np.array_equal(ms_back_erb, ms_group_row)
+      and np.array_equal(ms_row_erb, ms_ragged)
+      and len(ms_row_flat) == 12,
+      f"{len(ms_groups_flat)} flat groups -> {len(ms_row_flat)} bands; "
+      f"{len(ms_group_row)} ragged groups -> {len(ms_row_erb)} bands")
+
 # ------------------------------------------------- frequency-axis prediction (header bit 11)
 # The one piece of this grammar that changes samples rather than fields, so it gets checked as a
 # pair of claims: the field reads back as the filter that was written, and the filter is the same

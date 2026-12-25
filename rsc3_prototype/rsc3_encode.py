@@ -548,6 +548,154 @@ def ms_mask(L, R, width=None, quiet=MS_QUIET, group=None, edges=None, widths=Non
     return np.repeat(coarse, group, axis=1)[:, :nb]
 
 
+def _ms_row_from_groups(groups, nb, group):
+    """Expand one decision per MS_GROUP bands back to a per-band mask."""
+    g = np.asarray(groups, np.uint8).reshape(-1) & np.uint8(1)
+    if group == 1:
+        return g
+    return np.repeat(g, group)[:nb]
+
+
+def _ms_groups_from_row(row, nb, group):
+    """Collapse a per-band mask to the group decisions the stream actually carries."""
+    row = np.asarray(row, np.uint8).reshape(-1) & np.uint8(1)
+    if group == 1:
+        return row.copy()
+    ng = (nb + group - 1) // group
+    return row[np.minimum(np.arange(ng) * group, nb - 1)].copy()
+
+
+def ms_mask_rdo(L, R, sr, budget, width=None, edges=None, widths=None,
+                quiet=MS_QUIET, group=None, psycho=True, fill=True, shape=False,
+                mode="safe", pvq=False, pvq_cap=0, pvq_compact=False, pvq_refine=False,
+                fold=False, sblock=st.SHAPE_BLOCK, tns_order=None, tns_gate="band",
+                base=None, lam_factor=2.0, lam=None, max_sweeps=2, cache=None):
+    """Choose the mid/side group mask by rate/distortion search instead of the quiet rule.
+
+    The heuristic asks whether mid or side is 10 dB quieter than the quieter input, which
+    ignores two things the final file pays for: changing the split changes every band's
+    exponent/count/mantissa fields, and the two channels each receive the same flat plane
+    budget, so killing one channel does not hand its budget to the other. That is why the
+    heuristic can lose badly on material whose channels are nearly identical: rotating makes
+    mid 3 dB louder and leaves the side's planes unspent. This searches the actual group
+    decisions the stream carries (MS_GROUP bands at a time) against the encoder's own
+    reconstruction error and written field bits, starting from the heuristic mask so a file
+    can only move when a toggle improves the score. Encoder-only: the mask is already in the
+    payload, so the decoder and every old file read the same grammar.
+
+    The Lagrange price is derived from the heuristic mask's own distortion/bit ratio times
+    `lam_factor` (or supplied as `lam`). A fixed price does not travel across signal levels:
+    distortion scales with the waveform squared while bit counts do not, so a quiet fixture
+    and a loud one need prices several orders of magnitude apart. The search evaluates one
+    frame at a time because every field except exponent/count delta coding is per-frame; the
+    delta cost is approximated by the single-frame writer cost, which is the same for both
+    sides of a toggle up to the band's own fields.
+    """
+    group = st.MS_GROUP if group is None else int(group)
+    if group < 1:
+        raise ValueError(f"mid/side group {group} is not a positive count")
+    L = np.asarray(L, np.float64)
+    R = np.asarray(R, np.float64)
+    if L.shape != R.shape:
+        raise ValueError(f"mid/side pair shapes differ: {L.shape} vs {R.shape}")
+    nfr, nc = L.shape
+    if edges is None and widths is None:
+        width = int(WIDTH if width is None else width)
+        nb = n_bands(nc, width)
+        if nb % group:
+            raise ValueError(f"{nb} bands is not a multiple of mid/side group {group}")
+    else:
+        if widths is None:
+            widths = np.diff(np.asarray(edges, np.int64))
+        else:
+            widths = np.asarray(widths, np.int64).reshape(-1)
+        nb = int(widths.size)
+    nb = int(nb)
+    ng = (nb + group - 1) // group
+    if base is None:
+        base = ms_mask(L, R, width, quiet=quiet, group=group, edges=edges, widths=widths)
+    base = np.asarray(base, np.uint8).reshape(nfr, nb)
+    geo = {"edges": edges, "widths": widths}
+    cache = {} if cache is None else cache
+
+    def frame_cost(f, groups):
+        key = (f, tuple(int(v) for v in groups))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        row = _ms_row_from_groups(groups, nb, group)
+        left = L[f:f + 1]
+        right = R[f:f + 1]
+        if np.any(row):
+            M, S = st.ms_rotate(left, right, row[None, :], width, **geo)
+        else:
+            M, S = left, right
+        recs = []
+        bits = 0
+        for ci, Ar in enumerate((M, S)):
+            Adb = 20.0 * np.log10(np.maximum(np.abs(Ar), 1e-30))
+            thr = r3.threshold_dbfs(Adb, sr, nc, psycho=psycho)
+            tns_k = None
+            if tns_order is not None:
+                tns_k, thr_coded, _hot = tns_prepare(Ar, Adb, thr, sr,
+                                                     order=tns_order, gate=tns_gate)
+                if thr_coded is not None:
+                    thr = thr_coded
+                tns_k = tns_k[:1]
+            _p, rec, cost = encode_channel(
+                Ar, sr, budget, psycho=psycho, want_cost=True, fill=fill, mode=mode,
+                shape=shape, A_db=Adb, thr=thr, pvq=pvq, pvq_cap=pvq_cap,
+                pvq_compact=pvq_compact, pvq_refine=pvq_refine, fold=fold,
+                sblock=sblock, ms=(row[None, :] if ci == 0 else None), tns=tns_k)
+            recs.append(rec)
+            bits += int(cost.sum())
+        if np.any(row):
+            rl, rr = st.ms_unrotate(recs[0], recs[1], row[None, :], width, **geo)
+        else:
+            rl, rr = recs
+        err = float(np.sum((rl - left) ** 2) + np.sum((rr - right) ** 2))
+        out = (err, float(bits))
+        cache[key] = out
+        return out
+
+    base_groups = [_ms_groups_from_row(base[f], nb, group) for f in range(nfr)]
+    if lam is None:
+        if lam_factor is None:
+            lam = 1.1 / (float(budget) * float(budget))
+        else:
+            D0 = 0.0
+            B0 = 0.0
+            for f in range(nfr):
+                e, b = frame_cost(f, base_groups[f])
+                D0 += e
+                B0 += b
+            lam = float(lam_factor) * (D0 / max(B0, 1.0))
+    else:
+        lam = float(lam)
+
+    rows = []
+    for f in range(nfr):
+        gs = base_groups[f].copy()
+        e, b = frame_cost(f, gs)
+        best = e + lam * b
+        for _ in range(int(max_sweeps)):
+            changed = False
+            for gi in range(ng):
+                cand = gs.copy()
+                cand[gi] ^= 1
+                ee, bb = frame_cost(f, cand)
+                val = ee + lam * bb
+                if val < best - 1e-15:
+                    best = val
+                    e, b = ee, bb
+                    gs = cand
+                    changed = True
+            if not changed:
+                break
+        rows.append(_ms_row_from_groups(gs, nb, group))
+    return np.stack(rows).astype(np.uint8)
+
+
 # ------------------------------------------------------- prediction filter (header bit 11)
 # This is the whole encoder-side decision about the frequency-axis prediction filter: what to fit,
 # which frames may pay for it, and what threshold a frame that takes it has to be coded against.
@@ -1056,13 +1204,19 @@ def main():
                          "pay for a lift anywhere in it")
     stereo = ap.add_mutually_exclusive_group()
     stereo.add_argument("--ms", dest="ms", action="store_true",
-                        help="code a stereo band as mid/side when the quieter of mid and "
-                             "side is about 10 dB below the quieter of left and right, "
-                             "judged on four bands at a time. Default for two channels. "
-                             "A frame that is all one way is two bits; a mixed frame "
-                             "sends one decision per group of four")
+                        help="choose a per-group mid/side mask on four-band groups, by a "
+                             "rate/distortion search over the encoder's own reconstruction and "
+                             "field bits (starting from the old quiet-band rule). Default for "
+                             "two channels. A frame that is all one way is two bits; a mixed "
+                             "frame sends one decision per group of four")
     stereo.add_argument("--no-ms", dest="ms", action="store_false",
                         help="code left and right independently, the previous stereo bitstream")
+    ap.add_argument("--ms-heuristic", action="store_true",
+                    help="choose mid/side with the old quiet-band rule only (a band rotates "
+                         "when the quieter of mid and side is about 10 dB below the quieter of "
+                         "left and right), instead of the rate/distortion group search. "
+                         "Encoder only: the mask is still in the payload, so the decoder and "
+                         "old files do not change")
     ap.set_defaults(ms=None)
     args = ap.parse_args()
     # Fold is the production reconstruction by default, independent of the noise-floor flag. Tying
@@ -1201,6 +1355,12 @@ def main():
     for c in range(nch):
         A_all.append(r3.amplitude(r3.analyse(x[:, c], N2)[0], N2))
         bar.pump()
+    tns_fit_order = None
+    if args.tns:
+        tns_fit_order = min(st.tns_order(N2), r3.TNS_ORDER if args.tns_order is None
+                            else int(args.tns_order))
+        if tns_fit_order < 1:
+            raise SystemExit("--tns-order has to be at least 1")
     # Rotate before the mask and the rate solve. Waterfill, fill, shape, and
     # the pyramid then see the channels the file actually stores. An all-clear
     # mask leaves the spectra alone and the flag clear, so that file stays the
@@ -1210,14 +1370,61 @@ def main():
     if args.ms:
         if A_all[0].shape != A_all[1].shape:
             raise ValueError("the two channels do not share a spectrum shape")
-        ms_rows = ms_mask(A_all[0], A_all[1], WIDTH, edges=EDGES, widths=BW)
-        if np.any(ms_rows):
+        base_ms = ms_mask(A_all[0], A_all[1], WIDTH, edges=EDGES, widths=BW)
+        if args.ms_heuristic:
+            ms_rows = base_ms if np.any(base_ms) else None
+        else:
+            if args.budget is not None:
+                search_budget = int(args.budget)
+            else:
+                # The search compares masks at one fixed plane count, while the bitrate
+                # solve needs a mask first. Price the heuristic mask once (silently) to get
+                # the plane count the search and final solve aim for; after the search the
+                # chosen mask is priced again below and may move that count.
+                if np.any(base_ms):
+                    R0, R1 = st.ms_rotate(A_all[0], A_all[1], base_ms, WIDTH,
+                                          edges=EDGES, widths=BW)
+                    ms0 = base_ms
+                else:
+                    R0, R1 = A_all[0], A_all[1]
+                    ms0 = None
+                pair0 = [R0, R1]
+                prep0 = []
+                for A in pair0:
+                    Adb0 = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
+                    prep0.append((Adb0, r3.threshold_dbfs(Adb0, sr, A.shape[1],
+                                                          psycho=psycho)))
+                tns0 = [None, None]
+                if tns_fit_order is not None:
+                    for ci, (A, (Adb0, th0)) in enumerate(zip(pair0, prep0)):
+                        k0, th_on, _hot = tns_prepare(A, Adb0, th0, sr,
+                                                      order=tns_fit_order, gate=args.tns_gate)
+                        tns0[ci] = k0
+                        if th_on is not None:
+                            prep0[ci] = (Adb0, th_on)
+                search_budget = plane_budget_for(
+                    pair0, prep0, sr, args.bitrate * 1000.0 / (sr / (N2 // 2)),
+                    fill_fields, args.fill_shape, args.fill_mode, args.pvq, psycho,
+                    ms_all=[ms0, None], sblock=sblock, pvq_compact=args.pvq_compact,
+                    tns_all=tns0)
+            bar.set_label("mid/side")
+            ms_cand = ms_mask_rdo(
+                A_all[0], A_all[1], sr, search_budget, width=WIDTH, edges=EDGES, widths=BW,
+                psycho=psycho, fill=fill_fields, shape=args.fill_shape, mode=args.fill_mode,
+                pvq=args.pvq, pvq_cap=args.pvq_cap, pvq_compact=args.pvq_compact,
+                pvq_refine=args.pvq_refine, fold=args.fold, sblock=sblock,
+                tns_order=tns_fit_order, tns_gate=args.tns_gate, base=base_ms)
+            ms_rows = ms_cand if np.any(ms_cand) else None
+        if ms_rows is not None:
             A_all[0], A_all[1] = st.ms_rotate(A_all[0], A_all[1], ms_rows, WIDTH,
                                                edges=EDGES, widths=BW)
             ms_all[0] = ms_rows
         else:
-            ms_rows = None
-            print("   mid/side left off: no band got quieter that way", flush=True)
+            if args.ms_heuristic:
+                print("   mid/side left off: no band got quieter that way", flush=True)
+            else:
+                print("   mid/side left off: the search kept every group independent",
+                      flush=True)
     bar.set_label("mask")
     # One mask per channel. The fill ceiling is that threshold, not a second model.
     prepared = []
@@ -1234,10 +1441,7 @@ def main():
     tns_info = None
     tns_on = False
     if args.tns:
-        order = min(st.tns_order(N2), r3.TNS_ORDER if args.tns_order is None
-                    else int(args.tns_order))
-        if order < 1:
-            raise SystemExit("--tns-order has to be at least 1")
+        order = tns_fit_order
         bar.set_label("prediction filter")
         # The shifted thresholds go into `prepared` and are read by both the rate solve and the
         # encode, so they have to come back out again if the feature turns itself off. A threshold
@@ -1352,7 +1556,10 @@ def main():
           + (", high dead bands folded up from live content" if args.fold else "")
           + (", pyramid vectors on every live band" if args.pvq else "")
           + (", counts and gain top bits derived, not sent" if args.pvq_compact else "")
-          + (", mid/side where that split is quieter" if ms_rows is not None else "")
+          + (", mid/side mask chosen by the quiet-band rule"
+             if ms_rows is not None and args.ms_heuristic else
+             (", mid/side mask chosen by rate/distortion search"
+              if ms_rows is not None else ""))
           + (f", frequency-axis prediction on {tns_info[1]:.0f}% of frames"
              if tns_info else "")
           + (f", mask lifted {args.temporal:.0f} dB into an attack" if args.temporal else "")
