@@ -1494,4 +1494,29 @@ because an allocation that changes is a different codec and not a faster one:
   own threshold, which the current "spectrum restored" case cannot express), or the tool's docstring
   has to carry the limit. Left as it is, the next person to run EAR on two fill arms will read a
   verdict out of it.
-- The model is numpy. Encoding is far too slow for real time, and the decoder does not exist.
+- **Decode speed has two arms and only one of them ships, so the arm that checks the other one
+  needs its own number.** The compiled stepping is the shipping path, and it is what people would
+  actually run: `hold.wav`, 90 s of two channels at 24 kbit/s, decodes in 2.57 s with TNS off and
+  2.66 s with it on, about 68x realtime, so adding the prediction filter cost 0.09 s and nobody
+  should have noticed. `RSC3_NO_JIT=1` is the arm that proves the compiled codec is a *faster* codec
+  and not a different one, and after TNS went in it had gone 25x: 59.77 s against 2.35 s for the same
+  file. The cause was vectorisation pointed the wrong way - the pure-Python inverse filter issued one
+  numpy call per bin per tap on rows holding a single value, 20.86 ms per frame, and it is the newest
+  recursion in the decoder, so it was the one thing the syntax tests never stressed. One row now walks
+  the recursion in scalar float64, the same taps in the same ascending order `rsc3_bits.lpc_inverse`
+  uses: 22.03 s to 1.57 s over 1056 frames of one real stream, 14.0x, samples identical, and the
+  verification arm is 2x the shipping arm instead of 25x.
+- **The compiled path is five recursions and a parity gate, not a faster interpreter.** `rice_decode`,
+  the gap decoder, three pyramid walks and `lpc_inverse` are each a Python function with a compiled
+  twin, and a disagreement between any pair of them is a format disagreement that no amount of
+  matching ES would reveal, because both sides produce plausible audio at different bit positions.
+  `test_roundtrip.py` now decodes every one of its arms twice, once compiled and once with
+  `RSC3_NO_JIT=1`, and requires the two wavs to be the same bytes; it is guarded on there being a
+  compiled path, so a box without numba says the check has nothing to say instead of passing
+  vacuously. It earned its keep the first day it existed, against the scalar fix above.
+- The model is numpy, and encoding is far too slow for real time. The "decoder does not exist" half
+  of this sentence is history - it comes from this prototype's first commit, and `rsc3_decode.py` is a
+  decoder, so the gap it describes has been closed for a while. The half still true is the harder one:
+  RSC3's decoder is Python, and nothing reads an RSC3 stream on Roblox. The published Lua decoder
+  belongs to the RSC2 line and cannot read these files, so porting this grammar is the remaining work,
+  and the speed entry above says it is a syntax-to-Luau problem and not a performance one.
