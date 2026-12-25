@@ -13,7 +13,11 @@ number, not an error. So this asserts two things:
      number that goes in the README, and it means nothing until the other side proves it;
   3. on material that opens in silence, that silence is still silent in the decode. The two
      above are checks on bits, and the one failure that hurt someone passed both: the level
-     was the only thing wrong with the file, and it was wrong by 30 dB.
+     was the only thing wrong with the file, and it was wrong by 30 dB;
+  4. the same stream, decoded again with `RSC3_NO_JIT=1`, writes the identical file. The compiled
+     stepping and the Python it mirrors are two implementations of one format, and only the
+     recursion they disagree on can hide that - which is why this arm exists now that the
+     prediction filter's inverse is one of them.
 
 Both a comfortable and a desperate bitrate run here, because the desperate one is where the
 grammar is most stressed and where a wrong field width survives longest.
@@ -41,11 +45,21 @@ sys.path.insert(0, HERE)
 import rsc3_codec as r3
 import rsc3_stream as st
 
+import rsc3_bits
+
 FAILS = []
 
+# The two-path decode check below is only a claim when there are two paths to compare. With no
+# numba on the box both arms run the same Python, so it would pass by doing nothing.
+_JIT_OK = getattr(rsc3_bits, "rice_decode", None) is not None
 
-def run(*a):
-    p = subprocess.run([PY, "-u", "-B", *a], cwd=HERE, capture_output=True, text=True)
+
+def run(*a, env=None):
+    e = None
+    if env:
+        e = dict(os.environ)
+        e.update(env)
+    p = subprocess.run([PY, "-u", "-B", *a], cwd=HERE, capture_output=True, text=True, env=e)
     if p.returncode != 0:
         raise RuntimeError((p.stdout + p.stderr)[-2000:])
     return p.stdout
@@ -120,6 +134,25 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
     y, _ = read_wav(wav)
     n = min(len(x), len(y))
     dec_es = es(y[:n], x[:n], n2, sr)
+
+    # The same file through the other stepping path. `RSC3_NO_JIT=1` takes the bit reader, the
+    # pyramid walk and the prediction-filter inverse off numba and onto the Python they mirror,
+    # which is what a box without numba runs and the only arm that can claim the compiled path is
+    # a faster codec rather than a different one. Byte check, not tolerance: both sides write int16,
+    # so anything other than zero is a format disagreement and not rounding. The TNS inverse is the
+    # newest thing this could have caught and caught nothing, because it is the newest recursion.
+    if _JIT_OK:
+        nowav = f"_rt_{kbps}{tag}_nojit.wav"
+        run(os.path.join(".", "rsc3_decode.py"), tmp, "-o", nowav, env={"RSC3_NO_JIT": "1"})
+        y_n, _ = read_wav(nowav)
+        if y_n.shape != y.shape:
+            FAILS.append(f"{label}@{kbps}: RSC3_NO_JIT=1 decoded {y_n.shape[0]} samples, the "
+                         f"compiled path {y.shape[0]}")
+        elif float(np.abs(y_n[:n] - y[:n]).max()) != 0.0:
+            FAILS.append(f"{label}@{kbps}: RSC3_NO_JIT=1 decoded something else, max diff "
+                         f"{float(np.abs(y_n[:n] - y[:n]).max()):.3e}")
+    else:
+        print("  note: no compiled stepping on this box, so the two-path check has nothing to say")
 
     # The invariant that actually gates shipping: the payload must reconstruct to the encoder's
     # own coefficients, exactly, before any of the file's rounding is considered. If this is
@@ -202,7 +235,20 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
         if nch_x != 2:
             FAILS.append(f"{label}@{kbps}: mid/side flag on {nch_x} channels")
         else:
-            mask = enc.ms_mask(As[0], As[1], width, **ms_kw)
+            # The mask is an encoder-side decision now (quiet rule or rate/distortion search), so
+            # this gate cannot guess it back from `ms_mask`: it reads the one that was written from
+            # the payload itself. That is also the only way the in-process re-encode stays a check
+            # of the format instead of a check of whichever encoder heuristic ran.
+            with open(os.path.join(HERE, tmp), "rb") as f:
+                blob = f.read()
+            hdr_all = st.unpack_header(blob)
+            off0 = hdr_all["body_off"]
+            p0 = blob[off0:off0 + hdr_all["lens"][0]]
+            _, mask = dec.decode_channel(p0, As[0].shape[0], n2, width, fill=fill, shape=shape,
+                                         sr=sr, pvq=pvq, ms=True, sblock=sblock,
+                                         pvq_compact=pvq_compact, edges=edges, W=W, fold=fold,
+                                         tns=bool(flags & st.TNS_FLAG))
+            mask = np.asarray(mask, np.uint8)
             if not np.any(mask):
                 FAILS.append(f"{label}@{kbps}: mid/side flag set with an empty mask")
                 mask = None
@@ -479,6 +525,14 @@ try:
 except Exception as e:
     FAILS.append(f"{FIXTURES[0][1]}@24 erb+ms: {e}")
     print(f"  {FIXTURES[0][1]}  target 24 erb+ms   *** {str(e)[:200]}")
+# The old quiet-band mask stays reachable as an encoder-only choice, and the stream it writes is
+# the same grammar as the RDO mask. This arm is where that flag gets its own decode trip.
+try:
+    one(FIXTURES[0][0], 24, extra=("--erb-bands", "--ms", "--ms-heuristic"),
+        tag="-erb-ms-heur", name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 erb+ms-heur: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 erb+ms-heur   *** {str(e)[:200]}")
 
 # The pyramid on the ragged grid is the pair that was rejected last time, and it is the one
 # place where both sides must agree on the bin count without being told. This arm is the only

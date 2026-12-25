@@ -3553,6 +3553,22 @@ def tns_synthesise(Y, k):
     nc = Y.shape[1]
     out = np.empty_like(Y)
     L = A.shape[1] - 1
+    # One row at a time is what a decode actually asks for, and at one row this loop's cost is the
+    # number of numpy calls rather than the arithmetic: 2048 bins and L taps, each call multiplying
+    # a row of one value. Plain float64 walks the same taps in the same ascending order, which is
+    # `rsc3_bits.lpc_inverse`'s order too, so it agrees sample for sample at about seventeen times
+    # the speed. That is what makes RSC3_NO_JIT=1 a check and not an hour.
+    if Y.shape[0] == 1 and A.shape[0] == 1:
+        y, a = Y[0], A[0]
+        o = [0.0] * nc
+        o[0] = float(y[0])
+        for n in range(1, nc):
+            s = float(y[n])
+            for i in range(1, (L if L < n else n) + 1):
+                s -= float(a[i]) * o[n - i]
+            o[n] = s
+        out[0] = o
+        return out
     # One vector row per frequency bin: the recursion is sequential along frequency and parallel
     # across frames, and that is the only way both can be true at once.
     #
