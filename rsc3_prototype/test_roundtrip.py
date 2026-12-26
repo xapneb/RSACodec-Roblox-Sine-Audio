@@ -271,10 +271,33 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
             tns_all[c] = k_c
             if th_on is not None:
                 enc_thr[c] = th_on
+    # A reservoir's plane counts are not one number, and the header carries only their mean, so
+    # re-encoding this reference at the mean writes a flat file and calls the difference a format
+    # bug. That is precisely what this gate did the first time it met a spread file: the encoder's
+    # ES and the decoder's agreed to 0.0003 dB, and the four failures were all against a reference
+    # built from the average. Rebuilding the spread is what keeps the byte check, and it is a
+    # reconstruction of the allocation and not a check of the rate control - same geometry, same
+    # mask, same target, asked of the same function - so if it ever lands somewhere else the red
+    # reads as "the search stopped being reproducible", which is worth knowing in its own right.
+    spread = None
+    if "--reservoir" in extra:
+        floor = (int(extra[extra.index("--reservoir-floor") + 1])
+                 if "--reservoir-floor" in extra else 1)
+        prepared = []
+        for a, th in zip(As, enc_thr):
+            adb = 20.0 * np.log10(np.maximum(np.abs(a), 1e-30))
+            prepared.append((adb, th if th is not None else
+                             r3.threshold_dbfs(adb, sr, a.shape[1], psycho=psycho)))
+        spread = enc.reservoir_budget_for(
+            As, prepared, sr, kbps * 1000.0 / (sr / (n2 / 2)) * As[0].shape[0] * nch_x, floor,
+            fill, shape, mode, psycho, ms_all=[mask, None] if ms else [None] * nch_x,
+            sblock=sblock, pvq_compact=pvq_compact, tns_all=tns_all)
+    budget_all = [spread[c] for c in range(nch_x)] if spread is not None else None
     recons, decs = [], []
     got_mask = None
     for c in range(nch_x):
-        p, rc = enc.encode_channel(As[c], sr, budget, psycho=psycho, want_cost=False, fill=fill,
+        p, rc = enc.encode_channel(As[c], sr, (budget_all[c] if budget_all is not None else budget),
+                                   psycho=psycho, want_cost=False, fill=fill,
                                    mode=mode, shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
                                    pvq_compact=pvq_compact, pvq_refine=refine, fold=fold,
                                    ms=(mask if ms and c == 0 else None),
@@ -505,6 +528,17 @@ for extra, tag in ((("--band-width", "16"), "-w16"), (("--shape-block", "2"), "-
     except Exception as e:
         FAILS.append(f"{FIXTURES[0][1]}@10 {tag}: {e}")
         print(f"  {FIXTURES[0][1]}  target 10 {tag}   *** {str(e)[:200]}")
+# The bit reservoir spends one file's budget unevenly, so the plane count moves from frame to frame
+# and every frame has to state its own. That is grammar the count field already allows, and the
+# failure mode if something reads it from anywhere else is not a crash: the reader would carry on,
+# read the wrong mantissa count, and hand back audio that sounds like audio. So this is a round trip
+# and not a unit test, and it runs at the rate where the spread is widest.
+for src, name in FIXTURES:
+    try:
+        one(src, 10, extra=("--reservoir",), tag="-reservoir", name=name)
+    except Exception as e:
+        FAILS.append(f"{name}@10 reservoir: {e}")
+        print(f"  {name}  target 10 reservoir   *** {str(e)[:200]}")
 
 # The ERB grid is the geometry with no width, so it cannot be checked by reading one off the
 # header. This arm is the only place in the gate where the two CLIs have to agree about band
