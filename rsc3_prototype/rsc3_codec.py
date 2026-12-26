@@ -866,6 +866,11 @@ def waterfill_select(A_db, threshold_db, band_level_db, budget_bits, max_bits=MA
     the bin's own level is not either. Both of those buy quantisation noise
     above what the bin was hiding. The sale check stays on the raw level.
     `band_level_db` must already be floored at the threshold.
+
+    `budget_bits` is a plane count, and it is a per-frame one when the file has a bit reservoir.
+    The two paths select the same bits and are kept apart because a rank over a row is a
+    partition and a rank over every row is a sort, which is the one thing about the vector that
+    costs more.
     """
     # Chunked, and the price table of a chunk is discarded. Holding every frame's prices
     # is about a gigabyte on a long file, which is the batch this codec already stopped doing.
@@ -873,12 +878,41 @@ def waterfill_select(A_db, threshold_db, band_level_db, budget_bits, max_bits=MA
     b = np.arange(1, max_bits + 1, dtype=np.float64)
     out = np.zeros(A_db.shape, np.int16)
     nc = A_db.shape[1]
+    per_frame = np.ndim(budget_bits) != 0
     for s in range(0, A_db.shape[0], CHUNK):
         e = min(s + CHUNK, A_db.shape[0])
         part = None if share_db is None else share_db[s:e]
         flat = _price_chunk(A_db[s:e], threshold_db[s:e], band_level_db[s:e], b, step, part)
-        out[s:e] = bits_from_prices(flat, budget_bits, nc, max_bits)
+        out[s:e] = bits_from_prices(flat, budget_bits[s:e] if per_frame else budget_bits,
+                                    nc, max_bits)
     return out
+
+
+def waterfill_floor(A_db, threshold_db, band_level_db, floor_db, max_bits=MAX_BITS_PER_COEF,
+                    share_db=None):
+    """
+    Which bits a price buys, when the price is the same on every frame.
+
+    This is the reservoir's decision rule, and it is the waterfill with the rank replaced by the
+    thing the rank is a proxy for. `allocate` picks the `B` dearest bit-planes in a frame, which
+    means every frame is charged at its own B-th price, and a file with B the same throughout is
+    a file whose rate is set but whose frames are not: the same number of planes buys a different
+    amount of audibility in a held chord and in a silence. Here the rank is gone and one price is
+    charged for the file, so a frame buys planes for as long as its own prices clear it.
+
+    The two rules select the same bits within a frame whenever the prices at the boundary are
+    distinct, which is what makes this interchangeable with `allocate` rather than a third codec.
+    It is also cheaper: a comparison where the rank is a partition, and no sort at all.
+    """
+    step = 6.02
+    b = np.arange(1, max_bits + 1, dtype=np.float64)
+    out = np.zeros(A_db.shape, np.int16)
+    for s in range(0, A_db.shape[0], CHUNK):
+        e = min(s + CHUNK, A_db.shape[0])
+        part = None if share_db is None else share_db[s:e]
+        flat = _price_chunk(A_db[s:e], threshold_db[s:e], band_level_db[s:e], b, step, part)
+        out[s:e] = (flat > floor_db).reshape(e - s, A_db.shape[1], max_bits).sum(axis=2)
+    return out.astype(np.int16)
 
 
 def _price_chunk(A_db, threshold_db, band_level_db, b, step, share_db=None):
@@ -916,19 +950,54 @@ def bits_from_prices(flat, budget_bits, ncoefs, max_bits=MAX_BITS_PER_COEF, sort
 
     `sorted_asc` is `np.sort(flat, axis=1)` when the caller is about to ask this of many
     budgets. Ties at the rank are left unbought.
+
+    A scalar budget is one plane count for every frame, which is what a file with no reservoir
+    runs. A vector of them is a per-frame budget: the same auction, one rank per row. The two
+    paths are not the same arithmetic cost, because the scalar's rank is a selection and the
+    vector's is a sort, and they are kept separate so the shipped path does not pay for the
+    other one. A vector whose entries are all equal takes the scalar path, so a reservoir that
+    was dialled to no spread produces the same bits as having not turned it on.
     """
     nfr, n = flat.shape
-    j = min(int(budget_bits), n - 1)
-    if sorted_asc is None:
-        floor = -np.partition(-flat, j, axis=1)[:, j]
+    if np.ndim(budget_bits):
+        j = np.clip(np.asarray(budget_bits, np.int64).reshape(-1), 0, n - 1)
+        if j.size == 1:
+            j = np.full(nfr, int(j[0]), np.int64)
+        srt = np.sort(flat, axis=1) if sorted_asc is None else sorted_asc
+        floor = np.take_along_axis(srt, (n - 1 - j)[:, None], axis=1)[:, 0]
     else:
-        floor = sorted_asc[:, n - 1 - j]
+        j = min(int(budget_bits), n - 1)
+        if sorted_asc is None:
+            floor = -np.partition(-flat, j, axis=1)[:, j]
+        else:
+            floor = sorted_asc[:, n - 1 - j]
     got = flat > floor[:, None]
     return got.reshape(nfr, ncoefs, max_bits).sum(axis=2).astype(np.int16)
 
 
+def plane_counts(A, sr, floor_db, psycho=True, edges=None, A_db=None, thr=None):
+    """How many planes each frame buys at this price.
+
+    Summing `waterfill_floor` over the frame is the same quantity the plane count is a proxy for,
+    which is what lets a rate control dial a price and hand the encoder a per-frame count instead.
+    The count is then spent by the rank rule, and the two agree on which bits they mean wherever
+    the prices at the boundary are distinct - the same condition that makes this an equivalent way
+    of selecting rather than a third allocator.
+    """
+    n_coefs = A.shape[1]
+    if edges is None:
+        edges = band_edges(n_coefs)
+    if A_db is None:
+        A_db = 20 * np.log10(np.maximum(np.abs(A), 1e-30))
+    if thr is None:
+        thr = threshold_dbfs(A_db, sr, n_coefs, psycho)
+    bl = np.maximum(_band_level_db(A_db, edges), thr)
+    d = waterfill_floor(A_db, thr, bl, float(floor_db), share_db=price_ref_db(bl))
+    return d.reshape(A_db.shape[0], -1).sum(axis=1).astype(np.int64)
+
+
 def allocate(A, sr, budget_bits, psycho=True, edges=None, search=False,
-             A_db=None, thr=None):
+             A_db=None, thr=None, floor_db=None):
     """
     Bits per (frame, coefficient). A is `amplitude()`-converted coefficients, one row per frame.
 
@@ -946,6 +1015,14 @@ def allocate(A, sr, budget_bits, psycho=True, edges=None, search=False,
         thr = threshold_dbfs(A_db, sr, n_coefs, psycho)
     blevel = _band_level_db(A_db, edges)
     bl = np.maximum(blevel, thr)
+    if floor_db is not None:
+        # A price floor is not a budget, so it takes the selection path and not the bisection:
+        # the bisection's whole job is to find the floor that matches a plane count, which is
+        # the thing this argument has replaced.
+        if search:
+            raise ValueError("a price floor already *is* the floor the bisection searches for")
+        return waterfill_floor(A_db, thr, bl, float(floor_db),
+                               share_db=price_ref_db(bl)).astype(int)
     if search:
         if PRICE_REF_SHARE:
             # The bisection prices and counts with the same quantity - room = (S - floor)/6.02 -

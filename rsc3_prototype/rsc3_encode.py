@@ -139,7 +139,7 @@ def _mask_bits(ms):
 
 
 def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
-                sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None):
+                sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None, floor_db=None):
     """Bits write_frame will emit for these frames, plus the mid/side mask.
 
     With pyramids, the gain exponent is the band energy and the shape bits are
@@ -160,7 +160,8 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
         A = st.tns_predict(A, tns)
         A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
     A3 = band_stack(A, WIDTH)
-    bits = band_bits(A, sr, budget, A_db=A_db, thr=thr, pvq=pvq, pvq_compact=pvq_compact)
+    bits = band_bits(A, sr, budget, A_db=A_db, thr=thr, pvq=pvq, pvq_compact=pvq_compact,
+                     floor_db=floor_db)
     E = st.band_exponents(A3)
     if pvq:
         l2 = np.sqrt(np.maximum((A3 ** 2).sum(axis=-1), 0.0))
@@ -228,7 +229,8 @@ def _price_runs(nfr):
 
 
 def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
-               progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None):
+               progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None,
+               floor_db=None):
     """File bits per frame, priced on the file rather than on a sample of it.
 
     `plane_budget_for` dials against this, so it is the number the whole encode is sized by: a bias
@@ -237,17 +239,26 @@ def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
 
     tns is this channel's prediction coefficients, sliced the same way the frames are. It is not
     free side info and it is priced as though it were not.
+
+    floor_db is the reservoir's dial, and here it is the whole point of the function: a rate search
+    that priced a reservoir arm with a per-frame plane count would price a file that does not exist.
+
+    A per-frame plane count is sliced with the frames, like everything else here. On a file that
+    runs to more than one price run, leaving the vector whole would read the counts off the front of
+    the file for every run, which prices the wrong frames and lands no rate at all.
     """
     bits = 0
     frames = 0
+    per_frame = np.ndim(budget) != 0
     for s, w in _price_runs(A.shape[0]):
         if progress is not None:
             progress()
-        bits += _field_bits(A[s:s + w], sr, budget, A_db[s:s + w], thr[s:s + w],
+        bits += _field_bits(A[s:s + w], sr, budget[s:s + w] if per_frame else budget,
+                            A_db[s:s + w], thr[s:s + w],
                             fill, shape, mode, pvq=pvq,
                             ms=None if ms is None else ms[s:s + w], sblock=sblock,
                             pvq_compact=pvq_compact,
-                            tns=None if tns is None else tns[s:s + w])
+                            tns=None if tns is None else tns[s:s + w], floor_db=floor_db)
         frames += w
     return bits / frames
 
@@ -351,6 +362,69 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
     if abs(ratio - 1.0) < 0.02:
         return chosen
     return solve(target_bpf / ratio)
+
+
+def reservoir_budget_for(A_all, prepared, sr, target_bits, floor_planes, fill, shape, mode,
+                         psycho, ms_all=None, progress=None, sblock=st.SHAPE_BLOCK,
+                         pvq_compact=False, tns_all=None):
+    """Plane counts, one per frame, from a single price charged across the file.
+
+    `plane_budget_for` buys the same count in every frame, which sets the file's rate and leaves its
+    frames alone: the same 190 planes buy a held chord and a room tone differently, and the file
+    pays for that difference twice - once in the quiet frames that did not need them and once in
+    the loud ones that did. Here the rank is replaced by the price it stands for, so a frame buys
+    planes for as long as its own prices clear the file's price, and the budget follows the audio.
+
+    `floor_planes` is not decoration. With fold on, a frame with no planes and nothing live to fold
+    decodes to silence, so a spread that pays for itself by finding frames with nothing in them
+    will find one with something the listener will miss. Guaranteeing every frame a few planes
+    costs a hundredth of a dB on the files measured and turns the holes off.
+
+    The dial is a bisection on the price, priced through the same `_price_bpf` the flat search
+    prices against. It has to be that model and not a plane-count one: moving the counts changes
+    what the count field costs, and a rate control that missed that would land the file under its
+    target and report the difference as quality.
+    """
+    if ms_all is None:
+        ms_all = [None] * len(A_all)
+    if tns_all is None:
+        tns_all = [None] * len(A_all)
+
+    def counts(tau):
+        out = []
+        for A, (Adb, thr) in zip(A_all, prepared):
+            j = r3.plane_counts(A, sr, tau, psycho=psycho, A_db=Adb, thr=thr, edges=EDGES)
+            if floor_planes:
+                j = np.maximum(j, int(floor_planes))
+            if progress is not None:
+                progress()
+            out.append(j.astype(np.int64))
+        return out
+
+    def price_bits(j_all):
+        tot = 0.0
+        for A, (Adb, thr), j, ms, tns in zip(A_all, prepared, j_all, ms_all, tns_all):
+            tot += _price_bpf(A, Adb, thr, sr, j, fill, shape, mode, progress=progress,
+                              sblock=sblock, pvq_compact=pvq_compact, tns=tns) * A.shape[0]
+        return tot
+
+    empty = counts(130.0)
+    if price_bits(empty) > target_bits:
+        # Even an empty file is over target, so there is nothing left to spread. Say so by
+        # handing back the floor, which is what the flat dial would spend in that file too.
+        return empty
+    lo, hi = -280.0, 130.0
+    best = counts(hi)
+    for _ in range(34):
+        mid = 0.5 * (lo + hi)
+        if price_bits(counts(mid)) > target_bits:
+            lo = mid
+        else:
+            hi = mid
+            best = counts(hi)
+        if hi - lo < 1e-6:
+            break
+    return best
 
 
 # The price an empty band is put at in the pyramid rank, in dB. It is not a threshold and not a
@@ -458,7 +532,7 @@ def _pvq_band_bits(A, sr, budget, psycho, A_db, thr, pvq_compact):
 
 
 def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False,
-              pvq_compact=False):
+              pvq_compact=False, floor_db=None):
     """
     Depth of each band.
 
@@ -469,10 +543,21 @@ def band_bits(A, sr, budget, psycho=True, A_db=None, thr=None, pvq=False,
     rank is the raw level. Masked bands stay closed. Pyramid budgets are
     actual shape-field bits, not depth steps, because a band's step cost
     depends on its width and depth (`_pvq_band_bits`).
+
+    `floor_db` is the reservoir's dial: one price charged across the whole file instead of the
+    same plane count charged in every frame. It is an argument rather than a second function
+    because the rest of this file has to keep one path to a depth map, and because a frame's
+    depth is what everything downstream reads. Where it is set, `budget` stops being a decision
+    and becomes what the file's own rate happened to need from a uniform frame.
     """
     if pvq:
+        if floor_db is not None:
+            raise ValueError("a price floor is a scalar-waterfill dial. Pyramid bands are priced "
+                             "per auditory filter and not per bit-plane, so there is no file-wide "
+                             "price to charge them at. Run the reservoir without --pvq.")
         return _pvq_band_bits(A, sr, budget, psycho, A_db, thr, pvq_compact)
-    b = r3.allocate(A, sr, budget, psycho=psycho, A_db=A_db, thr=thr, edges=EDGES)
+    b = r3.allocate(A, sr, budget, psycho=psycho, A_db=A_db, thr=thr, edges=EDGES,
+                    floor_db=floor_db)
     b = st.band_padded_max(band_stack(b, WIDTH), BW)
     return np.clip(b.astype(np.int64), 0, st.MAX_BITS)
 
@@ -801,7 +886,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
                    shape=False, build_recon=True, A_db=None, thr=None,
                    pvq=False, pvq_cap=0, progress=None, ms=None, sblock=st.SHAPE_BLOCK,
                    pvq_compact=False, pvq_refine=False, fold=False, plan=None,
-                   tns=None):
+                   tns=None, floor_db=None):
     """
     Returns (payload, recon), where recon is built by the shared reconstruct_bands - the same
     code the decoder will run - so the encoder's quality number is the decoder's, not the
@@ -916,7 +1001,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         plan("alloc", 1)
     bits = band_bits(A, sr, budget, psycho, A_db=A_db,
                      thr=thr if (pvq or run_cap or thr is not None) else None,
-                     pvq=pvq, pvq_compact=pvq_compact)
+                     pvq=pvq, pvq_compact=pvq_compact, floor_db=floor_db)
     if progress is not None:
         progress()
     A3 = band_stack(A, WIDTH)
@@ -1042,6 +1127,19 @@ def main():
                     help="waterfill bit-planes per frame, used as given. One plane is not "
                          "one file bit: a band codes every bin at its loudest depth, and "
                          "side info is extra. Overrides --bitrate")
+    ap.add_argument("--reservoir", dest="reservoir", action="store_true", default=False,
+                    help="spend the file's budget unevenly across its frames. One price is "
+                         "charged to the whole file and a frame buys planes for as long as its "
+                         "own prices clear it, so quiet frames pay and loud frames collect. The "
+                         "plane counts that comes out of are per frame, which is grammar the "
+                         "stream already has, so the decoder does not change. It is worth a lot "
+                         "on sparse material at low rate and about nothing at high rate, so it "
+                         "is off by default")
+    ap.add_argument("--reservoir-floor", type=int, default=1, dest="reservoir_floor", metavar="N",
+                    help="planes guaranteed to every frame under --reservoir. A frame left with "
+                         "nothing to buy and nothing live to fold decodes to silence, and this is "
+                         "what stops that: on the files measured it costs under 0.03 dB and turns "
+                         "every hole off. 0 turns the guard off")
     ap.add_argument("--ceiling", type=float, default=1.0,
                     help="if the decoded peak sits above this, store the gain that puts it "
                          "there. Measured per file, not a fixed pad. 0 leaves the level alone")
@@ -1484,15 +1582,57 @@ def main():
     # Hop is N2/2. --bitrate is file bits per second, and the plane count is whatever
     # makes the written fields add up to that. --budget skips the conversion.
     frate = sr / (N2 // 2)
+    if args.reservoir and args.pvq:
+        raise SystemExit("--reservoir is a scalar waterfill dial. Pyramid bands are priced per "
+                         "auditory filter and not per bit-plane, so there is no file-wide price to "
+                         "charge them at. Drop --reservoir, or drop --pvq.")
+
+    def flat_bits(budget):
+        """Bits this file would write at a flat plane count, across all channels."""
+        return sum(_price_bpf(A, Adb, thr, sr, budget, fill_fields, args.fill_shape,
+                              args.fill_mode, sblock=sblock, pvq_compact=args.pvq_compact,
+                              ms=ms, tns=tns) * A.shape[0]
+                   for A, (Adb, thr), ms, tns in zip(A_all, prepared, ms_all, tns_all))
+
     if args.budget is None:
         bar.set_label("rate")
         target_bpf = args.bitrate * 1000.0 / frate
-        chosen = plane_budget_for(A_all, prepared, sr, target_bpf, fill_fields,
-                                  args.fill_shape, args.fill_mode, args.pvq, psycho,
-                                  ms_all=ms_all, progress=bar.pump, sblock=sblock,
-                                  pvq_compact=args.pvq_compact, tns_all=tns_all)
+        if args.reservoir:
+            chosen = reservoir_budget_for(A_all, prepared, sr, target_bpf * nfr * nch,
+                                          args.reservoir_floor, fill_fields, args.fill_shape,
+                                          args.fill_mode, psycho, ms_all=ms_all,
+                                          progress=bar.pump, sblock=sblock,
+                                          pvq_compact=args.pvq_compact, tns_all=tns_all)
+        else:
+            chosen = plane_budget_for(A_all, prepared, sr, target_bpf, fill_fields,
+                                      args.fill_shape, args.fill_mode, args.pvq, psycho,
+                                      ms_all=ms_all, progress=bar.pump, sblock=sblock,
+                                      pvq_compact=args.pvq_compact, tns_all=tns_all)
+    elif args.reservoir:
+        # Same file, spread out. The target is what the flat dial spends this budget for, so
+        # --budget N --reservoir moves the same N planes' worth of bits between frames and does
+        # not quietly change the rate on the way.
+        bar.set_label("rate")
+        chosen = reservoir_budget_for(A_all, prepared, sr, flat_bits(args.budget),
+                                      args.reservoir_floor, fill_fields, args.fill_shape,
+                                      args.fill_mode, psycho, ms_all=ms_all, progress=bar.pump,
+                                      sblock=sblock, pvq_compact=args.pvq_compact,
+                                      tns_all=tns_all)
     else:
         chosen = args.budget
+
+    # A reservoir's dial is not one number, so anything that has to name the rate uses the mean of
+    # what each frame bought. That includes the header's budget field, which the decoder prints and
+    # reads nothing out of, and it is why a spread file still says what it is worth.
+    spread = isinstance(chosen, list)
+    budget_field = (int(round(float(np.mean([float(np.mean(j)) for j in chosen]))))
+                    if spread else int(chosen))
+    if spread:
+        per = np.concatenate([j.reshape(-1) for j in chosen])
+        print(f"   bit reservoir: one price across the file, {int(round(per.mean()))} planes per "
+              f"frame on average ({int(per.min())}..{int(per.max())}), "
+              f"{int(round(args.reservoir_floor))} guaranteed, "
+              f"{int((per == 0).sum())} of {per.size} channel-frames left with nothing", flush=True)
 
     def run(budget):
         payloads, recons, costs = [], [], []
@@ -1504,7 +1644,8 @@ def main():
 
             if nch > 1:
                 bar.set_label(prefix)
-            p, rc, cost = encode_channel(A, sr, budget, psycho=psycho,
+            p, rc, cost = encode_channel(A, sr, budget[ci] if isinstance(budget, list) else budget,
+                                         psycho=psycho,
                                          want_cost=True, fill=fill_fields,
                                          mode=args.fill_mode, shape=args.fill_shape,
                                          A_db=Adb, thr=th,
@@ -1522,7 +1663,7 @@ def main():
             abs(int(c.sum()) - len(p) * 8) for c, p in zip(costs, payloads)]
 
     try:
-        phase[0] = f"encode  {chosen} b/f"
+        phase[0] = f"encode  {budget_field} b/f" + (" spread" if spread else "")
         bar.set_label(phase[0])
         payloads, recons, kbps, cost, drift = run(chosen)
         if ms_rows is not None:
@@ -1550,7 +1691,8 @@ def main():
     finally:
         bar.close()
 
-    print(f"   budget {chosen} b/f   scale {cost[0] / nfr:7.1f} b/f   "
+    print(f"   budget {budget_field} b/f" + (" spread" if spread else "") +
+          f"   scale {cost[0] / nfr:7.1f} b/f   "
           f"bits {cost[1] / nfr:6.1f} b/f   mantissa {cost[2] / nfr:7.1f} b/f   "
           f"fill {cost[3] / nfr:5.1f} b/f"
           + (f"   shape {cost[4] / nfr:5.1f} b/f" if args.fill_shape else "")
@@ -1573,7 +1715,9 @@ def main():
              if tns_info else "")
           + (f", mask lifted {args.temporal:.0f} dB into an attack" if args.temporal else "")
           + (f", shape words span {sblock} band" + ("s" if sblock != 1 else "")
-             if args.fill_shape else ""))
+             if args.fill_shape else "")
+          + (", bit reservoir: one price charged to the file, so frames pay what their own prices "
+             "clear" if args.reservoir else ""))
     # The fields must add up to the bytes. Attributed bits can only differ from the file by
     # the final byte-flush padding, so a drift over 7 bits means a field went unwritten, or
     # read twice, and no rate number printed below is worth quoting.
@@ -1581,11 +1725,12 @@ def main():
     print(f"   field accounting vs bytes on disk: drift {max(drift)} bits "
           f"{'(flush padding only)' if not bad else '*** UNACCOUNTED BITS ***'}")
     if args.budget is None:
-        print(f"   budget {chosen} b/f   set for {args.bitrate:g} kbit/s per channel")
+        print(f"   budget {budget_field} b/f" + (" spread" if spread else "") +
+              f"   set for {args.bitrate:g} kbit/s per channel")
     if ms_rows is not None:
         print(f"   mid/side on {100.0 * float(np.mean(ms_rows)):.0f}% of bands"
               f"   mask {_mask_bits(ms_rows) / nfr:.1f} b/f")
-    h = st.pack_header(sr, nch, N2, WIDTH, n_samp, chosen, [len(p) for p in payloads],
+    h = st.pack_header(sr, nch, N2, WIDTH, n_samp, budget_field, [len(p) for p in payloads],
                        flags=(st.FILL_FLAG if fill_fields else 0)
                              | (st.SHAPE_FLAG if args.fill_shape else 0)
                              | (st.FOLD_FLAG if args.fold else 0)

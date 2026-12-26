@@ -9,7 +9,8 @@ ships.
 
 ```
 rsc3_stream.py          container, bit grammar, and the frame the decoder reads
-rsc3_encode.py          encoder CLI: --bitrate searches a budget, --budget spends one
+rsc3_encode.py          encoder CLI: --bitrate searches a budget, --budget spends one,
+                        --reservoir spends that budget across frames instead of in them
 rsc3_decode.py          decoder CLI, which needs nothing but the file
 rsc3_codec.py           model core - transform, thresholds, allocation, quantiser
 test_stream.py          grammar and sound-identity regressions against _ref_stream.py
@@ -39,6 +40,12 @@ _listen_fill.py         cuts the A/B clips the listening decision still needs
 _tns_probe.py           rate-matched sweep of prediction-filter arms, scored by EAR
 _tns_gate.py            which frame gate the filter ships with, measured per fixture
 _tns_ab.py              the listening pairs for the shipped prediction configuration
+_reservoir_model.py     the reservoir's ceiling, priced without a buffer model
+_reservoir_real.py      the same arms written to files, rate matched on bytes and not on targets
+_reservoir_floor.py     per-frame score for those arms, with the plane floor as a dial
+_reservoir_cli.py       flag off / flag on through both CLIs at one landed rate
+_reservoir_ms.py        reservoir against mid/side, to see which axis the bits move along
+_zero_plane_check.py    what a frame that bought nothing actually decodes to
 ```
 
 Two of these auditors shipped with the same 60 dB unit error and both are marked where they are
@@ -700,8 +707,9 @@ trick that costs side info is charged **inside** the budget or the comparison do
   through both CLIs; `test_stream.py` checks the group helpers against the stream's own grouping on
   both grids, ragged tail included. Nobody has listened to RDO against the heuristic yet.
 
-- **Cross-frame bit allocation is worth up to about +2.5 dB, and it needs no new syntax.** Two
-  separate claims, both measured. First the format question, because it decides the design: the
+- **Cross-frame bit allocation ships behind `--reservoir`, off, and it is worth about +4 dB at
+  12 kbit/s and nothing at all at 64.** Two separate claims, both measured. First the format
+  question, because it decides the design: the
   header's plane count is not read during reconstruction. Patching a real file's budget word from
   343 to 3767, payload left byte-identical, decodes to identical samples - `read_frame` recovers
   each band's depth from the frame's own counts, so per-frame plane counts are already legal and a
@@ -767,10 +775,66 @@ trick that costs side info is charged **inside** the budget or the comparison do
   The fix also takes away a conclusion that was doing work elsewhere. `_cat15hf` at 64 kbit/s gains
   1.48 dB, so "there is nothing to win at high rate" was a 16-bin artifact and not a flat
   rate-distortion curve; `_cat15` at 64 kbit/s still gains nothing, so the shape is fixture-dependent
-  and not a rate story. Nothing here is built. The claim is that the format already permits it and
-  the prize is a couple of dB at the rates this project is actually pitched at, which is more than
-  everything else in this file currently moves, and that makes it the first candidate worth an
-  actual buffer model.
+  and not a rate story.
+
+  **It is built now, as `--reservoir`.** The dial is one price charged to the whole file, bisected
+  against the same `_price_bpf` the flat search prices against, and a frame buys planes for as long as
+  its own prices clear it; `r3.plane_counts` turns that price into one plane count per frame, which is
+  grammar the count field already has, so `read_frame` and the header do not change. The rate control
+  has to price the file and not a count, because spreading the counts changes what the count field
+  costs. `--reservoir-floor`, default 1 plane, is not decoration: a frame that can buy nothing and has
+  nothing live to fold decodes to silence, which `_zero_plane_check.py` measured by writing an entire
+  file at zero planes and getting -240 dBFS back rather than hiss. What it costs, landed through the
+  CLI on the shipping flags (fill, shape, fold, mid/side by rate/distortion, all three fixtures are
+  15 s stereo, ES from the encoder's own convention):
+
+  | file | kbit/s | flat | reservoir | Δ ES | bytes | rate error |
+  |---|--:|--:|--:|--:|--:|--:|
+  | `_cat15` | 12 | 32.876 | 36.811 | **+3.94** | 45,053 → 45,317 | +0.58% |
+  | `_cat15` | 24 | 34.927 | 34.936 | +0.01 | 90,340 → 90,519 | +0.21% |
+  | `_cat15` | 64 | 35.243 | 35.243 | +0.00 | 240,973 → 241,226 | +0.11% |
+  | `_soup15` | 12 | 12.588 | 16.142 | **+3.55** | 45,105 → 45,431 | +0.67% |
+  | `_soup15` | 24 | 16.705 | 17.344 | +0.64 | 90,281 → 90,779 | +0.58% |
+  | `_soup15` | 64 | 17.575 | 17.578 | +0.00 | 240,953 → 241,523 | +0.23% |
+
+  Three things that table says which the model did not. The gain is led by rate and modulated by
+  fixture: about 4 dB at 12 kbit/s on both clips measured there, +1.72 dB on `_cat15hf` at 24 (the
+  mid/side arm, below), +0.64 dB on `_soup15` at 24, +0.01 on `_cat15` at 24, and exactly nothing in
+  any 64 kbit/s cell, where every frame can already buy what it needs and a price with no floor has
+  nothing to refuse. The spread files run 0.1 to 0.7% bigger at the same stated rate, because
+  per-frame counts are wider to state than one constant, and the bisection prices that and lands it,
+  so it is a tax and not an overspend. And the model's own headline cell is wrong: `_cat15hf` at
+  64 kbit/s promised +1.48 and the file delivers +0.00, so the +2.5 dB above is a ceiling on paper,
+  and it is the one number here that should not be quoted from `_reservoir_model.py` again.
+
+  **The flat cell on `cat15` is not a small gain, it is a substitution.** Measured on a mono downmix
+  that cell gained +1.11 dB; measured as a real stereo file it gains +0.01, and the control run says
+  what happened to the difference:
+
+  | file | kbit/s | mid/side | flat | reservoir | Δ ES |
+  |---|--:|:--|--:|--:|--:|
+  | `_cat15` | 24 | on | 34.927 | 34.936 | +0.01 |
+  | `_cat15` | 24 | off | 33.373 | 34.408 | +1.04 |
+  | `_cat15` | 64 | on | 35.243 | 35.243 | +0.00 |
+  | `_cat15` | 64 | off | 34.536 | 34.539 | +0.00 |
+  | `_cat15hf` | 24 | on | 13.659 | 15.384 | **+1.72** |
+  | `_cat15hf` | 24 | off | 10.635 | 11.707 | +1.07 |
+
+  Turn mid/side off and the reservoir earns +1.04 dB on `_cat15`, while mid/side alone earns +1.55 dB
+  in that cell. So on that file they are one economy seen from two axes, and quoting +3.94 dB at
+  12 kbit/s together with +1.04 at 24 would double-count it. On `_cat15hf` they compose instead: +1.72
+  on top of mid/side, more than the +1.07 without it. That mid/side's channel axis is the *reason* the
+  frame axis is redundant on `cat15` is inference; what is measured is only that they substitute in
+  one cell and stack in another.
+
+  Flag off writes the same bytes as before the change - the same `_cat15.wav` at 24 kbit/s hashes to
+  `AB64C67E…42FE` on both trees, 90,340 B - and a spread file decodes identically under
+  `RSC3_NO_JIT=1`. `test_roundtrip.py` runs one reservoir arm so a count field that moves frame to
+  frame is exercised through both CLIs, and the header's budget word on a spread file is the mean of
+  the counts, so a file still states its own worth to anything that reads only the header. What is
+  still open is the part the numbers cannot see: nobody has listened to it, and the per-frame error
+  distribution has not been measured in the coefficient domain, so how many frames a spread costs
+  more than the file mean reports is not known.
 
 - **ERB now combines with `--pvq`, and the pyramid is where the ragged grid pays most.** A pyramid
   is bought in codebooks sized by the bins a pulse can sit in, so the flat grid's fixed width was
