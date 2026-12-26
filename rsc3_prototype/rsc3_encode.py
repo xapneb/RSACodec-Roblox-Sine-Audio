@@ -147,11 +147,18 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
     on those bands. The mask is only present on channel 0, and its size does
     not depend on the plane count.
 
-    tns, when set, is this slice's prediction coefficients. The field is priced with them because
-    it is written with them, and because a rate model that does not charge for a filter it is
-    running is a model that lets the encoder buy a mechanism with bits it never counted.
+    tns, when set, is this slice's prediction coefficients. It is priced the way the writer uses it:
+    the coefficients, the exponents and the mantissas come off the residual the filter produces, while
+    the level words stay on the audio. Charging only the filter's own field is what let a model that
+    never ran the filter price a frame the writer never writes; on 15 s of _soup15 at 24 kbit/s that
+    mis-sized the file by 2.8% on a mid-only channel and 13.9% on the side one, which is why every
+    --tns run landed 5-8% under the bitrate it had just been solved for.
     """
     nfr, nc = A.shape
+    A_lvl = A
+    if tns is not None:
+        A = st.tns_predict(A, tns)
+        A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
     A3 = band_stack(A, WIDTH)
     bits = band_bits(A, sr, budget, A_db=A_db, thr=thr, pvq=pvq, pvq_compact=pvq_compact)
     E = st.band_exponents(A3)
@@ -171,8 +178,10 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
     shapes = None
     # Both fields are painted from one array now: the band's own energy. The shape word used to
     # ask for the mask as a ceiling and the run law used to ask for it per band; neither does, so
-    # the rate model has one fewer thing it can disagree with the writer about.
-    lvl = st.band_fill_level(A3, W=BW) if (fill or shape) else None
+    # the rate model has one fewer thing it can disagree with the writer about. And they are painted
+    # off the audio even when a filter is running, because a band's word is that band's own energy
+    # and not the residual it happens to be coded through - the same split encode_channel makes.
+    lvl = st.band_fill_level(band_stack(A_lvl, WIDTH), W=BW) if (fill or shape) else None
     if fill:
         fills = st.run_fill_words_all(lvl, bits, mode)
     if shape:

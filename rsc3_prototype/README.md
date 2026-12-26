@@ -1034,6 +1034,55 @@ trick that costs side info is charged **inside** the budget or the comparison do
   granularity is not what a rate target is decided by.
 
 
+- **A prediction filter made that same dial read the wrong spectrum, and it surfaced as a rate problem
+  rather than an error.** `encode_channel` with a filter on quantises the residual
+  (`A = st.tns_predict(A, tns)`, and `A_db` recomputed from it) while keeping the level words on the
+  audio - which is what the decoder does back. `_field_bits` had no equivalent step: it derived the
+  exponents and mantissas from `band_stack(A)` of the audio and added the filter's own field on top.
+  So the model charged the filter for its side info and took no credit for the mantissas it deletes,
+  billing a file that is never written. Priced at 435 b/f on `_soup15` (15 s stereo, `WIDTH 32`, the
+  geometry the CLI derives for this target):
+
+  | arm | model / payload |
+  |---|--:|
+  | filter off, both channels | **1.000** |
+  | filter on, mid | 1.028 |
+  | filter on, side | **1.139** |
+
+  The control being exact is the finding: this is not model drift, it is the filter. +47 b/f per frame
+  per channel on the mean, spent before the solver even starts, so a run that asked for 24 kbit/s
+  wrote this:
+
+  | `_soup15` at `--bitrate 24` | before | after |
+  |---|--:|--:|
+  | flag-off default | 90,281 B / 24.07 | **90,281 B / 24.07** |
+  | `--no-ms` | 90,130 B / 24.02 | **90,130 B / 24.02** |
+  | `--tns` | 83,148 B / 22.17 | **90,374 B / 24.10** |
+  | `_cat15hf --tns` | 85,646 B / 22.84 | **90,294 B / 24.08** |
+
+  The two flag-off rows are byte-identical, which is the property this change had to have: it is gated
+  on a filter being present, so a file with no filter is not re-sized, not re-decided, not re-coded.
+  The fix is the residual step and nothing else - price the residual, keep the levels on the audio,
+  exactly the split `encode_channel` documents. It is not a syntax change and needs no header flag,
+  because per-frame plane counts were always legal: nothing in the grammar moved, only the number that
+  chooses them.
+
+  **Why no check caught it, which is the part to remember.** The only place the codec ever holds its
+  own model against its own writer is the pyramid probe in `plane_budget_for`, and that sits behind
+  `if not pvq: return chosen` - it runs when pyramids run. `--tns` ships with pyramids off, so a
+  cross-check that would have caught this was gated behind a flag that is off, on a feature that is
+  off. The drift print that every rate number here depends on stayed at 2-7 bits and was right to,
+  because it compares payload to cost, and the writer agrees with itself.
+
+  What this takes back out of the file: anything quoted at `--bitrate N` with `--tns` on was landing
+  5-8% short of what it said, so those arms were not rate matched and their quality deltas were not
+  comparable deltas. Pairs made by byte-matching were safe already - matching a byte count does not
+  care what the model thinks - which is why `_tns_ab.py`'s table survived this and the CLI arms did
+  not. Re-measured through both CLIs at a rate both arms got, `--tns` lands 0.37 to 1.70 dB *under*
+  the flag-off arm on fitted ES at 24 kbit/s across `_cat15`, `_cat15hf` and `_soup15`, so the flag
+  stays off on the metric case as well as on the one that still needs a listener.
+
+
 - **Silence is now an assertion, and it needed one.** `test_roundtrip.py` got a `-lead` case: the
   fixture with 1.5 s of digital silence in front of it, encoded on the erb/pyramid arm and checked
   for staying silent to −80 dBFS. Whether that case is worth its runtime was measured and not
