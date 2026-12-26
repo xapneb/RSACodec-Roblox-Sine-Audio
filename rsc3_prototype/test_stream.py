@@ -248,11 +248,15 @@ old_h = cur.unpack_header(cur.pack_header(48000, 1, N2, W, 4800, 256, [0], flags
 new_h = cur.unpack_header(cur.pack_header(48000, 1, N2, W, 4800, 256, [0],
                                           flags=cur.FOLD_FLAG))
 taken = (cur.FILL_FLAG | cur.SHAPE_FLAG | cur.GAIN_FLAG | cur.PVQ_FLAG | cur.MS_FLAG
-         | cur.SHAPE_BLOCK_SHIFT | cur.PVQ_COMPACT_FLAG | cur.SHAPE_UNIT | cur.ERB_FLAG)
+         | cur.SHAPE_BLOCK_SHIFT | cur.PVQ_COMPACT_FLAG | cur.SHAPE_UNIT | cur.ERB_FLAG
+         | cur.TNS_FLAG)
 check("the header carries band folding, and old files read it clear",
       cur.FOLD_FLAG & taken == 0 and not (old_h["flags"] & cur.FOLD_FLAG)
       and bool(new_h["flags"] & cur.FOLD_FLAG),
       f"FOLD_FLAG={cur.FOLD_FLAG}, old flags={old_h['flags']}, new flags={new_h['flags']}")
+check("the header carries rank coding on its own bit",
+      cur.RANK_FLAG == 4096 and cur.RANK_FLAG & (taken | cur.FOLD_FLAG) == 0,
+      f"RANK_FLAG={cur.RANK_FLAG}, clear of every flag a decoder already reads")
 
 # 4 ------------------------------------------------------------------ shape field
 # The shape field is new grammar with a derived region, so its whole correctness claim is that
@@ -424,6 +428,68 @@ ks_wrong, _q_wrong, _i_wrong = cur.read_pvq_field(r_new, np.array([0, 1]), b_two
 check("the flag decides the field, not the reader's taste",
       ks_old == want_k and ks_wrong != want_k,
       f"the old field reads {ks_old} and a compact field read as the old one gives {ks_wrong}")
+
+# The rank-coded field. Three claims: two frames through one persistent model round-trip (the
+# second frame's segment is conditioned on the first frame's pulse vectors, so a model that
+# resets or learns in the wrong order desyncs there and nowhere else), the estimator charges
+# the writer's bits exactly with the model carried across the same two frames, and a frame the
+# segment cannot win falls back to the fixed width while still teaching the model - the
+# decoder unrankes those indexes and learns the same symbols, so the two models stay equal
+# whichever form carried each frame.
+rank_frames = []
+for shift in (0, 1):
+    fr = [None] * NB
+    bb = np.zeros(NB, np.int64)
+    for jj, rec in enumerate(row):
+        q, y = rec
+        y2 = np.roll(np.asarray(y, np.int64), shift)
+        fr[jj] = (q, y2)
+        bb[jj] = b_two[jj]
+    rank_frames.append((fr, bb))
+for compact in (True, False):
+    wr = cur.Writer()
+    wm = cur._RankModel()
+    wbits = 0
+    for fr, bb in rank_frames:
+        t0 = wr.bits()
+        cur.write_pvq_bands(wr, fr, bb, compact=compact, rank=True, rank_model=wm)
+        wbits += wr.bits() - t0
+    rm = cur._RankModel()
+    rd = cur.Reader(wr.done())
+    ok = True
+    for fr, bb in rank_frames:
+        at = np.flatnonzero(bb > 0)
+        ks_r, qs_r, idxs_r = cur.read_pvq_field(rd, at, bb, W64, compact=compact,
+                                                rank=True, rank_model=rm)
+        for jj in at:
+            q, y = fr[jj]
+            ok = ok and np.array_equal(cur.pvq_from_index(idxs_r[list(at).index(jj)],
+                                                          W64, ks_r[list(at).index(jj)]),
+                                       np.asarray(y, np.int64)) and qs_r[list(at).index(jj)] == q
+    est_r = cur.frame_costs(np.zeros((2, NB), np.int64),
+                            np.stack([bb for _fr, bb in rank_frames]),
+                            np.zeros((2, NB, W64), np.int64), W64,
+                            pvq_frames=[fr for fr, _bb in rank_frames],
+                            pvq_compact=compact, rank=True)
+    same_model = (wm.mag == rm.mag and wm.sign == rm.sign and wm.prev == rm.prev)
+    check(f"a rank-coded pyramid field round-trips over two frames (compact={compact})",
+          ok and same_model and int(est_r[5]) == int(wbits),
+          f"writer {wbits} b, estimator {int(est_r[5])} b, models equal {same_model}")
+# The fallback: one shallow band, whose fixed index costs a handful of bits, cannot pay the
+# segment's length word and flush, so the frame is written fixed - and whatever the form, the
+# reader's model ends where the writer's did.
+wf4 = cur.Writer()
+wm4 = cur._RankModel()
+one = [None] * NB
+one[0] = row[0]
+cur.write_pvq_bands(wf4, one, b_two, compact=True, rank=True, rank_model=wm4)
+rm4 = cur._RankModel()
+ks4, qs4, idxs4 = cur.read_pvq_field(cur.Reader(wf4.done()), np.array([0]), b_two, W64,
+                                     compact=True, rank=True, rank_model=rm4)
+check("a frame the segment cannot win is written fixed and still teaches the model",
+      np.array_equal(cur.pvq_from_index(idxs4[0], W64, ks4[0]), np.asarray(row[0][1], np.int64))
+      and wm4.prev == rm4.prev and wm4.mag == rm4.mag,
+      f"{wf4.bits()} bits for one depth-1 band, models equal {wm4.mag == rm4.mag}")
 
 # 6b ----------------------------------------------------------------- both fields on real audio
 # The two checks above are hand-made records, which is what makes them able to name the edges. What
@@ -1013,7 +1079,7 @@ hd = subprocess.run([sys.executable, os.path.join(HERE, "rsc3_decode.py"), "--he
                     capture_output=True, text=True)
 named = [f for f in ("--pvq", "--pvq-compact", "--no-pvq-compact", "--pvq-cap", "--band-width",
                      "--erb-bands", "--shape-block", "--bitrate", "--budget", "--fold",
-                     "--no-fold", "--tns", "--tns-order", "--tns-gate") if f not in hp.stdout]
+                     "--no-fold", "--tns", "--tns-order", "--tns-gate", "--rank") if f not in hp.stdout]
 check("the encoder's --help renders and names its fields",
       hp.returncode == 0 and not named,
       (hp.stderr.strip()[-160:] if hp.returncode else "")

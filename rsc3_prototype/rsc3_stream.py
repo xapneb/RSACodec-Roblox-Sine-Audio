@@ -42,6 +42,7 @@ and a shared implementation makes that structurally impossible.
 """
 from __future__ import annotations
 
+import bisect
 import struct
 
 import numpy as np
@@ -117,6 +118,20 @@ FOLD_FLAG = 1024
 # field depends on both sides deriving the same K, so the encoder says so rather than writing a
 # stream whose counts are only knowable to the machine that wrote them.
 PVQ_COMPACT_FLAG = 128
+# Header flag bit 12: pyramid shape indexes are range-coded instead of written at the
+# fixed ceil(log2 count(n,K)) width. The index of a band is a number in a codebook the
+# file can name, but the indexes the placer actually produces occupy a small corner of
+# it - measured on a 32-bin band, 2,597 to 12,071 distinct indexes out of spaces of
+# 9.6e7 to 9.1e31 - and the pulse vectors behind them repeat from frame to frame. A
+# range coder over the combinadic walk (last coordinate first, pulses remaining as
+# the state, frequencies conditioned on the previous frame's pulse at the same bin)
+# learns that from the file itself, shared across the channel and updated identically
+# on both sides; no model is sent. The gain and count fields stay as the compact
+# field writes them; only the indexes move, into one length-prefixed segment per
+# frame so the decoder can hand the coder a closed byte string and step back into
+# the bit grammar at a known place. A file with the bit clear reads the fixed
+# width, byte for byte.
+RANK_FLAG = 4096
 MS_GROUP = 4
 _MS_SCALE = float(np.sqrt(0.5))
 # Header flag bit 1: dead bands above SHAPE_F0 carry the shape field. One delta-coded level
@@ -1793,6 +1808,299 @@ def _read_gamma(r):
     return (1 << z) | r.get(z)
 
 
+# --------------------------------------------------------- rank entropy coding
+#
+# The pyramid shape index names one of up to 2**107 pulse vectors, and the placer
+# uses a few thousand of them, spread over the whole codebook, so no bit of the
+# index is biased on its own. What is biased is the vector: pulses land on the loud
+# bins, magnitudes repeat from frame to frame, and most coordinates are small. The
+# coder is therefore a range coder over the combinadic walk itself - the recursion
+# `pvq_count` splits the codebook on, last coordinate first, remaining pulses as
+# the state - with adaptive frequencies per (previous frame's pulse at this bin,
+# pulses remaining). Coding the walk rather than the index's bits is the whole
+# point: the bits of the index-value carry no frame-to-frame context, and the
+# walk's decisions are the coordinates a sustained spectrum repeats. The model is
+# rebuilt from the symbols on both sides, so it costs no bits in the file, and it
+# is carried across the frames of one channel.
+#
+# A frame's indexes are one segment: the bytes are length-prefixed in the bit
+# grammar, and the segment carries its own flush. That is what lets a decoder that
+# reads a whole bit grammar step out of it for one field and back in again - a
+# range coder fed from, and feeding into, the shared bitstream would hold bits of
+# the next field in its lookahead when the field ends, and the resync would be a
+# guess. The price is the length word (24 bits a frame) and the flush (a handful of
+# bytes a frame); measured against what the fixed width spends, both are noise.
+
+_RANK_TOT = 4096
+_RANK_LEN_BITS = 24
+_RANK_MAX = (1 << 16) - 1
+_RANK_HALF = 1 << 15
+_RANK_Q1 = 1 << 14
+_RANK_Q3 = 3 << 14
+
+
+class _RankModel:
+    """Adaptive counts for the combinadic walk's branch decisions.
+
+    The walk codes a band's pulse vector from its last coordinate down, exactly the
+    recursion the combinadic index is built from: at each coordinate the remaining
+    pulse count `krem` bounds the magnitude, and the sign is one more choice. The
+    context for both choices is (previous frame's pulse at this same bin, krem) -
+    the previous frame is the strongest predictor a sustained spectrum has, and it
+    is one the decoder holds for free, because it decoded that frame and unranked
+    the same vector a frame ago. `prev` is that state: band index to its last pulse
+    vector, updated after each band on both sides at the same point.
+
+    Counts halve back toward uniform at _RANK_TOT/2 total, which keeps every
+    symbol's scaled frequency at least 1 - the arithmetic coder's splits are never
+    empty, and a symbol nobody has sent yet keeps a price instead of becoming
+    impossible.
+    """
+
+    __slots__ = ("mag", "sign", "prev")
+
+    def __init__(self):
+        self.mag = {}
+        self.sign = {}
+        self.prev = {}
+
+    @staticmethod
+    def _cumfreq(counts):
+        total = sum(counts)
+        cum = [0]
+        acc = 0
+        for c in counts:
+            acc += c
+            cum.append(acc * _RANK_TOT // total)
+        return cum
+
+    def mag_cum(self, key, nomag):
+        c = self.mag.get(key)
+        if c is None:
+            c = [1] * nomag
+            self.mag[key] = c
+        elif len(c) < nomag:
+            c.extend([1] * (nomag - len(c)))
+        return self._cumfreq(c)
+
+    def mag_update(self, key, sym):
+        c = self.mag[key]
+        c[sym] += 1
+        if sum(c) >= _RANK_TOT // 2:
+            self.mag[key] = [(x + 1) >> 1 or 1 for x in c]
+
+    def sign_cum(self, key):
+        c = self.sign.get(key)
+        if c is None:
+            c = [1, 1]
+            self.sign[key] = c
+        total = c[0] + c[1]
+        mid = max(1, min(_RANK_TOT - 1, c[0] * _RANK_TOT // total))
+        return [0, mid, _RANK_TOT]
+
+    def sign_update(self, key, sym):
+        c = self.sign[key]
+        c[sym] += 1
+        if c[0] + c[1] >= _RANK_TOT // 2:
+            self.sign[key] = [(c[0] + 1) >> 1 or 1, (c[1] + 1) >> 1 or 1]
+
+
+class _RankEncoder:
+    __slots__ = ("low", "high", "pending", "bits")
+
+    def __init__(self):
+        self.low = 0
+        self.high = _RANK_MAX
+        self.pending = 0
+        self.bits = bytearray()
+
+    def _emit(self, bit):
+        self.bits.append(bit)
+        if self.pending:
+            self.bits.extend([1 - bit] * self.pending)
+            self.pending = 0
+
+    def encode(self, cum_lo, cum_hi):
+        rng = self.high - self.low + 1
+        new_high = self.low + (rng * cum_hi) // _RANK_TOT - 1
+        new_low = self.low + (rng * cum_lo) // _RANK_TOT
+        self.low = new_low
+        self.high = new_high if new_high >= new_low else new_low
+        while True:
+            if self.high < _RANK_HALF:
+                self._emit(0)
+                self.low <<= 1
+                self.high = (self.high << 1) | 1
+            elif self.low >= _RANK_HALF:
+                self._emit(1)
+                self.low = (self.low - _RANK_HALF) << 1
+                self.high = ((self.high - _RANK_HALF) << 1) | 1
+            elif self.low >= _RANK_Q1 and self.high < _RANK_Q3:
+                self.pending += 1
+                self.low = (self.low - _RANK_Q1) << 1
+                self.high = ((self.high - _RANK_Q1) << 1) | 1
+            else:
+                break
+
+    def finish(self):
+        self.pending += 1
+        self._emit(0 if self.low < _RANK_Q1 else 1)
+        return np.packbits(np.frombuffer(bytes(self.bits), dtype=np.uint8)).tobytes()
+
+
+class _RankDecoder:
+    __slots__ = ("data", "at", "low", "high", "code")
+
+    def __init__(self, data):
+        self.data = bytes(data)
+        self.at = 0
+        self.low = 0
+        self.high = _RANK_MAX
+        self.code = 0
+        for _ in range(16):
+            self.code = (self.code << 1) | self._raw_bit()
+
+    def _raw_bit(self):
+        byte_at = self.at >> 3
+        if byte_at >= len(self.data):
+            self.at += 1
+            return 0
+        bit = (self.data[byte_at] >> (7 - (self.at & 7))) & 1
+        self.at += 1
+        return bit
+
+    def decode(self, cum):
+        rng = self.high - self.low + 1
+        scaled = ((self.code - self.low + 1) * _RANK_TOT - 1) // rng
+        sym = bisect.bisect_right(cum, scaled) - 1
+        if sym < 0:
+            sym = 0
+        elif sym >= len(cum) - 1:
+            sym = len(cum) - 2
+        new_high = self.low + (rng * cum[sym + 1]) // _RANK_TOT - 1
+        new_low = self.low + (rng * cum[sym]) // _RANK_TOT
+        self.low = new_low
+        self.high = new_high if new_high >= new_low else new_low
+        bit = sym
+        while True:
+            if self.high < _RANK_HALF:
+                self.low <<= 1
+                self.high = (self.high << 1) | 1
+                self.code = (self.code << 1) | self._raw_bit()
+            elif self.low >= _RANK_HALF:
+                self.low = (self.low - _RANK_HALF) << 1
+                self.high = ((self.high - _RANK_HALF) << 1) | 1
+                self.code = ((self.code - _RANK_HALF) << 1) | self._raw_bit()
+            elif self.low >= _RANK_Q1 and self.high < _RANK_Q3:
+                self.low = (self.low - _RANK_Q1) << 1
+                self.high = ((self.high - _RANK_Q1) << 1) | 1
+                self.code = ((self.code - _RANK_Q1) << 1) | self._raw_bit()
+            else:
+                break
+        return bit
+
+
+def _rank_walk(items, model, enc):
+    """One pass over a frame's pulse vectors along the combinadic walk.
+
+    With an encoder attached the symbols are coded; without one they are only
+    learned from. Both forms update the model identically, because the model is a
+    function of the pulse vectors themselves: a frame written at the fixed width
+    still teaches it, on the writer side from the vectors it placed and on the
+    reader side from the vectors it unranked out of the fixed indexes. That is
+    what keeps a cold model from being starved by its own fallback - the segment
+    has to be allowed to lose its first frames and learn from them anyway.
+    """
+    for y, j in items:
+        y = [int(v) for v in y]
+        prev = model.prev.get(int(j))
+        krem = sum(abs(v) for v in y)
+        for pos in range(len(y) - 1, -1, -1):
+            py = prev[pos] if prev is not None and len(prev) == len(y) else 0
+            key = (py, krem)
+            v = y[pos]
+            cum = model.mag_cum(key, krem + 1)
+            if enc is not None:
+                enc.encode(cum[abs(v)], cum[abs(v) + 1])
+            model.mag_update(key, abs(v))
+            if v:
+                scum = model.sign_cum(key)
+                s = 0 if v > 0 else 1
+                if enc is not None:
+                    enc.encode(scum[s], scum[s + 1])
+                model.sign_update(key, s)
+            krem -= abs(v)
+        model.prev[int(j)] = tuple(y)
+
+
+def _rank_segment(items, model=None):
+    """Range-code one frame's pulse vectors along the combinadic walk.
+
+    items are (pulse vector, band index) in field order. Each vector is coded from
+    its last coordinate down - the recursion `pvq_count` splits on - with the pulse
+    count still unplaced bounding the next magnitude. Coding the walk instead of
+    the index's bits is what lets the model condition on the previous frame: the
+    index is a number whose bits carry no such context, while the walk's decisions
+    are the coordinates themselves.
+    """
+    if model is None:
+        model = _RankModel()
+    enc = _RankEncoder()
+    _rank_walk(items, model, enc)
+    return enc.finish()
+
+
+def _rank_learn(items, model):
+    """Teach the model from pulse vectors recovered out of the fixed-width form."""
+    _rank_walk(items, model, None)
+
+
+def _rank_unsegment(specs, data, model=None):
+    """Mirror of _rank_segment. specs are (bin count, pulse count, band index)."""
+    if model is None:
+        model = _RankModel()
+    dec = _RankDecoder(data)
+    out = []
+    for w, k, j in specs:
+        w = int(w)
+        krem = int(k)
+        prev = model.prev.get(int(j))
+        y = [0] * w
+        for pos in range(w - 1, -1, -1):
+            py = prev[pos] if prev is not None and len(prev) == w else 0
+            key = (py, krem)
+            cum = model.mag_cum(key, krem + 1)
+            m = dec.decode(cum)
+            model.mag_update(key, m)
+            if m:
+                scum = model.sign_cum(key)
+                s = dec.decode(scum)
+                model.sign_update(key, s)
+                y[pos] = -m if s else m
+            krem -= m
+        model.prev[int(j)] = tuple(y)
+        out.append(pvq_index(np.asarray(y, np.int64))[0])
+    return out
+
+
+def _rank_frame_segment(items, fixed_bits, model):
+    """The segment for one frame, or None when the fixed width is cheaper.
+
+    Both shapes are measured and the cheaper is written, the same rule the counts
+    field already follows: a segment the model cannot predict (noise-like material
+    whose frames do not resemble their predecessors) must not be forced on the file
+    just because the flag is set. The model learns from the frame either way - the
+    decoder unranks the fixed indexes back into pulse vectors and teaches it the
+    same symbols - so a cold model is not starved by losing its first frames.
+    Returns (segment or None, index bits including the choice bit).
+    """
+    seg = _rank_segment(items, model)
+    seg_bits = _RANK_LEN_BITS + 8 * len(seg)
+    if seg_bits < fixed_bits:
+        return seg, 1 + seg_bits
+    return None, 1 + int(fixed_bits)
+
+
 def _put_wide(w, value, width):
     """MSB-first, 16 bits at a time. Writer.put stores the value in an int64."""
     value = int(value)
@@ -2351,43 +2659,67 @@ def plan_pvq(A, E, b, mant, sr, n2, width, k_cap=0):
     return recs[0], pulses[0], E[0]
 
 
-def pvq_bands_cost(recs, b, compact=False):
+def pvq_bands_cost(recs, b, compact=False, rank=False, rank_model=None):
     """Bits write_frame will spend on the pyramid bands of one frame.
 
     `compact` is the header flag, not a preference: it decides whether the frame pays the
     per-frame derived-count bit and whether a band pays a count and a whole gain.
     """
-    return pvq_field_cost(recs, b, compact)
+    return pvq_field_cost(recs, b, compact, rank=rank, rank_model=rank_model)
 
 
-def pvq_field_cost(recs, b, compact=False):
+def pvq_field_cost(recs, b, compact=False, rank=False, rank_model=None):
     """Bits `write_pvq_bands` will spend, computed without writing them.
 
     The estimator and the writer have to agree bit for bit or every rate the solve prints is
     wrong in the same direction forever, so this walks the same records the writer is handed,
     in the same order, and asks the same two questions: does every band keep the K its depth
     names, and how wide is each piece.
+
+    With `rank` the index piece is not a width but a segment: the cost is the exact segment
+    the writer would emit, which is why the adaptive model is an argument. A caller pricing a
+    whole channel passes one model and lets it learn across the loop, the way the writer's
+    does; a caller pricing one frame gets a fresh model, which is what the writer does with
+    no model handed to it.
     """
     rows = []
+    seg_items = []
     for j, rec in enumerate(recs):
         if rec is None:
             continue
         y = np.asarray(rec[1], np.int64)
-        rows.append((int(b[j]), int(y.size), max(int(np.abs(y).sum()), 1)))
+        k = int(np.abs(y).sum())
+        idx = pvq_index(y)[0] if rank else 0
+        rows.append((int(b[j]), int(y.size), k, idx))
+        if rank:
+            seg_items.append((y, j))
     if not rows:
         return 0
+    if rank:
+        if rank_model is None:
+            rank_model = _RankModel()
+        fixed_bits = sum(_index_bits(n, k) for _bj, n, k, _idx in rows)
+        _seg, idx_bits = _rank_frame_segment(seg_items, fixed_bits, rank_model)
+    else:
+        idx_bits = None
     if not compact:
-        return sum(_gamma_bits(k) + bj + _index_bits(n, k) for bj, n, k in rows)
+        if rank:
+            return (sum(_gamma_bits(max(k, 1)) + bj for bj, _n, k, _idx in rows) + idx_bits)
+        return sum(_gamma_bits(max(k, 1)) + bj + _index_bits(n, k) for bj, n, k, _idx in rows)
     ktabs = {}
     derived = True
-    for bj, n, k in rows:
+    for bj, n, k, _idx in rows:
         if n not in ktabs:
             ktabs[n] = pvq_k_table(n)
         ktab = ktabs[n]
-        derived = derived and (k == int(ktab[min(bj, MAX_BITS)]))
+        derived = derived and (max(k, 1) == int(ktab[min(bj, MAX_BITS)]))
     # An escape frame pays the gamma code as well as the bit that announced it.
-    extra = 0 if derived else sum(_gamma_bits(k) for _bj, _n, k in rows)
-    return 1 + extra + sum(pvq_gain_width(bj, True) + _index_bits(n, k) for bj, n, k in rows)
+    extra = 0 if derived else sum(_gamma_bits(max(k, 1)) for _bj, _n, k, _idx in rows)
+    if rank:
+        return (1 + extra
+                + sum(pvq_gain_width(bj, True) for bj, _n, _k, _idx in rows) + idx_bits)
+    return 1 + extra + sum(pvq_gain_width(bj, True) + _index_bits(n, k)
+                           for bj, n, k, _idx in rows)
 
 
 _MODEL_COST = {}
@@ -2451,7 +2783,7 @@ def pvq_model_costs(band_bits, width, compact=False, W=None):
     return out
 
 
-def write_pvq_bands(w, recs, b, compact=False):
+def write_pvq_bands(w, recs, b, compact=False, rank=False, rank_model=None):
     """Every pyramid band of one frame, as one field.
 
     A band's piece is short and fixed in shape: a pulse count, that band's gain, and the index
@@ -2469,8 +2801,17 @@ def write_pvq_bands(w, recs, b, compact=False):
     of K says so with the bit that opens the field and pays the gamma code back for every band in
     it. The escape is there so that the derived count is a claim the reader can always check rather
     than an assumption it has to trust.
+
+    `rank` is RANK_FLAG: the count and gain fields are written exactly as without it, and the
+    index bits - all of them, for the frame, in band order - go into one range-coded segment
+    behind a 24-bit byte length instead of being spelled out at their fixed widths. The
+    segment is closed (it carries its own flush), so the grammar after this field is read
+    from a known bit position on both sides. `rank_model` carries the adaptive probabilities
+    across the frames of a channel; left out, each call starts a fresh model, which is
+    what a reader handed no model does.
     """
     rows = []
+    seg_items = []
     derived = True
     ktabs = {}
     for j, rec in enumerate(recs):
@@ -2480,12 +2821,12 @@ def write_pvq_bands(w, recs, b, compact=False):
         y = np.asarray(y, np.int64)
         idx, ncode = pvq_index(y)
         k = max(int(np.abs(y).sum()), 1)
+        wj = int(y.size)
         if compact:
             # The same question the estimator asks, asked once here so the flag and the fields
             # cannot disagree about what this frame contains. On a ragged grid the table is a
             # function of the band's own bin count, so one table per width seen, in a dict the
             # flat grid never notices.
-            wj = int(y.size)
             if wj not in ktabs:
                 ktabs[wj] = pvq_k_table(wj)
             ktab = ktabs[wj]
@@ -2493,7 +2834,9 @@ def write_pvq_bands(w, recs, b, compact=False):
             if k != int(ktab[bj if bj <= MAX_BITS else MAX_BITS]):
                 derived = False
         rows.append((int(b[j]), int(q), k, idx,
-                     (int(ncode) - 1).bit_length() if ncode > 1 else 0))
+                     (int(ncode) - 1).bit_length() if ncode > 1 else 0, wj))
+        if rank:
+            seg_items.append((y, j))
     if not rows:
         return
     vals = []
@@ -2501,7 +2844,7 @@ def write_pvq_bands(w, recs, b, compact=False):
     if compact:
         vals.append(1 if derived else 0)
         wds.append(1)
-    for bj, q, k, idx, bits in rows:
+    for bj, q, k, idx, bits, _wj in rows:
         if compact:
             gw = max(bj - 1, 0)
             gv = pvq_gain_value(q, bj, True)
@@ -2516,6 +2859,8 @@ def write_pvq_bands(w, recs, b, compact=False):
             z = k.bit_length() - 1
             vals.append((k << bj) | q)
             wds.append(2 * z + 1 + bj)
+        if rank:
+            continue
         left = bits
         while left > 0:
             m = 16 if left > 16 else left
@@ -2523,9 +2868,87 @@ def write_pvq_bands(w, recs, b, compact=False):
             vals.append((idx >> left) & ((1 << m) - 1))
             wds.append(m)
     w.put_fields(np.asarray(vals, np.int64), np.asarray(wds, np.int64))
+    if rank:
+        if rank_model is None:
+            rank_model = _RankModel()
+        fixed_bits = sum(bits for _bj, _q, _k, _idx, bits, _wj in rows)
+        seg, _seg_bits = _rank_frame_segment(seg_items, fixed_bits, rank_model)
+        if seg is None:
+            w.put(0, 1)
+            fvals = []
+            fwds = []
+            for _bj, _q, _k, idx, bits, _wj in rows:
+                left = bits
+                while left > 0:
+                    m = 16 if left > 16 else left
+                    left -= m
+                    fvals.append((idx >> left) & ((1 << m) - 1))
+                    fwds.append(m)
+            if fvals:
+                w.put_fields(np.asarray(fvals, np.int64), np.asarray(fwds, np.int64))
+            return
+        if len(seg) >= (1 << _RANK_LEN_BITS):
+            raise ValueError("range-coded segment does not fit its length word")
+        w.put(1, 1)
+        w.put(len(seg), _RANK_LEN_BITS)
+        if seg:
+            w.put_bits(np.unpackbits(np.frombuffer(seg, dtype=np.uint8)))
 
 
-def read_pvq_field(r, at, b, width, compact=False, W=None):
+def _read_pvq_rank(r, at, depths, width, widths, compact, rank_model):
+    """The rank-coded pyramid field: count/gain in the shipped order, indexes in one segment.
+
+    The gains are read exactly as the fixed field reads them - the segment comes after all
+    of them, which is the one place the two grammars differ in order - and the segment is
+    then handed to the range decoder as a closed byte string. The reader's bit position
+    after the segment is the writer's, by the length word, whatever the coder did or did
+    not consume of its own flush.
+    """
+    if widths is None:
+        ws = [int(width)] * len(depths)
+    else:
+        ws = [int(w) for w in np.asarray(widths, np.int64).reshape(-1)]
+    ks = []
+    qs = []
+    specs = []
+    ktabs = {}
+    derived = bool(r.get(1)) if compact else False
+    for j, w, bj in zip(at, ws, depths):
+        bj = int(bj)
+        if compact:
+            if derived:
+                if w not in ktabs:
+                    ktabs[w] = pvq_k_table(w)
+                k = int(ktabs[w][bj if bj <= MAX_BITS else MAX_BITS])
+            else:
+                k = _read_gamma(r)
+            qs.append(r.get(bj - 1) + (1 << (bj - 1)))
+        else:
+            k = _read_gamma(r)
+            qs.append(r.get(bj))
+        specs.append((w, k, int(j)))
+        ks.append(k)
+    if not r.get(1):
+        # The segment lost this frame, so the indexes are at their fixed widths. The
+        # model still learns from them: unranking the fixed indexes gives the same
+        # pulse vectors the writer coded through its walk, so both sides' counts and
+        # previous-frame state stay identical whichever form carried the frame.
+        idxs = []
+        for w, k, _j in specs:
+            ncode = pvq_count(w, k)
+            nbits = (int(ncode) - 1).bit_length() if ncode > 1 else 0
+            idxs.append(r.get(nbits) if nbits else 0)
+        if rank_model is not None:
+            _rank_learn([(pvq_from_index(idx, w, k), j)
+                         for idx, (w, k, j) in zip(idxs, specs)], rank_model)
+        return ks, qs, idxs
+    seglen = r.get(_RANK_LEN_BITS)
+    data = bytes(r.get(8) for _ in range(seglen))
+    idxs = _rank_unsegment(specs, data, rank_model)
+    return ks, qs, idxs
+
+
+def read_pvq_field(r, at, b, width, compact=False, W=None, rank=False, rank_model=None):
     """One pyramid field, read in band order: (pulse counts, gains, indices).
 
     The mirror of `write_pvq_bands`, and the only place that grammar is read: `read_frame` calls
@@ -2543,6 +2966,11 @@ def read_pvq_field(r, at, b, width, compact=False, W=None):
     grid the reader must ask per band; when the claimed bands are all the same width - which is
     every file this codec shipped before the ERB flag - the widths fold away and the compiled
     single-table walk reads the same bytes it always did.
+
+    `rank` is RANK_FLAG: no compiled walk runs, because the indexes are not in this bitstream
+    at their fixed widths - they are in the segment that follows the gains, read by
+    `_read_pvq_rank`. `rank_model` is the decoder's half of the adaptive model, carried
+    across the channel's frames exactly as the writer carried its own.
 
     The two loops are written out separately rather than branched inside one, because this is the
     decoder's hottest path: a quarter of a million calls over a long file, and a helper call per
@@ -2563,6 +2991,8 @@ def read_pvq_field(r, at, b, width, compact=False, W=None):
             widths = None
         else:
             widths = warr[at]
+    if rank:
+        return _read_pvq_rank(r, at, depths, width, widths, compact, rank_model)
     buf = r.bitbuf()
     get = r.get
     seek = r.seek
@@ -2669,14 +3099,15 @@ def _read_pvq_ragged(r, at, widths, depths, compact):
     return ks, qs, idxs
 
 
-def read_pvq_band(r, width, E, b, compact=False):
+def read_pvq_band(r, width, E, b, compact=False, rank=False, rank_model=None):
     """One pyramid band, read and synthesised.
 
     read_frame reads a whole frame's live bands in one go through `read_pvq_field`, so this is
     what is left for callers that want a single band - and it goes through the same reader, which
     is the only way this file can claim there is one pyramid grammar.
     """
-    ks, qs, idxs = read_pvq_field(r, [0], [b], width, compact)
+    ks, qs, idxs = read_pvq_field(r, [0], [b], width, compact, rank=rank,
+                                  rank_model=rank_model)
     return pvq_synth_band(pvq_from_index(idxs[0], width, ks[0]), qs[0], E, b)
 
 
@@ -2691,7 +3122,7 @@ def fill_codes_all(A3all, ball, mode="safe"):
 
 
 def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, shape=None,
-                pvq=None, pvq_compact=False, W=None):
+                pvq=None, pvq_compact=False, W=None, rank=False, rank_model=None):
     """
     Append one frame's bands to `w`. The writer is told E, b and the mantissas and invents
     nothing: the encoder derives them with quantise_bands, and what the writer serialises is
@@ -2704,6 +3135,9 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
     pvq_compact is PVQ_COMPACT_FLAG: the pyramid field derives each band's pulse count from that
     band's own depth and sends the gain without the top bit that is always 1. It changes what is
     written, not what is decided, so the samples are the other flag's business, not this one's.
+
+    rank is RANK_FLAG, and rank_model is the channel's adaptive model for it, carried
+    across frames by the caller the same way prev_E and prev_b are.
 
     Returns (E, field_bits), counting this frame's cost in each of the four fields, read off
     the writer itself. The size report is then the truth about the file rather than a model of
@@ -2857,7 +3291,7 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
     npvq = 0
     if pvq is not None:
         t_pvq = w.bits()
-        write_pvq_bands(w, pvq, b, compact=pvq_compact)
+        write_pvq_bands(w, pvq, b, compact=pvq_compact, rank=rank, rank_model=rank_model)
         npvq = w.bits() - t_pvq
     # The fill field, last, because its run structure is derived from b and the decoder only
     # knows b after reading the counts. Nothing new is invented here: these are the very codes
@@ -2882,7 +3316,7 @@ def write_frame(w, E_band, b_band, mant, prev_E, prev_bits, width, fill=None, sh
 
 
 def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
-                pvq_frames=None, pvq_costs=None, pvq_compact=False, W=None):
+                pvq_frames=None, pvq_costs=None, pvq_compact=False, W=None, rank=False):
     """
     What one frame's fields cost, in bits, computed without writing a single bit.
 
@@ -2949,6 +3383,9 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
     if pvq_frames is not None:
         # The mask comes from the records the writer was handed, so which bands the scalar
         # field skipped is a per-frame list. This is the path that measures a real payload.
+        # The rank model is carried across the loop for the same reason the writer carries
+        # it across frames: its state after frame f is part of what frame f+1 costs.
+        rank_model = _RankModel() if rank else None
         for f in range(nfr):
             claimed = np.array([rec is not None for rec in pvq_frames[f]], dtype=bool)
             tot[2] += int(np.where(live[f] & ~claimed,
@@ -2956,7 +3393,8 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
                                                   (gb + 1 + np.maximum(ball[f], 1)),
                                                   W * (1 + np.maximum(ball[f], 1))),
                                    0).sum())
-            tot[5] += pvq_bands_cost(pvq_frames[f], ball[f], pvq_compact)
+            tot[5] += pvq_bands_cost(pvq_frames[f], ball[f], pvq_compact,
+                                     rank=rank, rank_model=rank_model)
     if fill_levels is not None:
         for f in range(nfr):
             tot[3] += fill_cost(ball[f], fill_levels[f])
@@ -2965,7 +3403,8 @@ def frame_costs(Eall, ball, mant, width, fill_levels=None, shape_fields=None,
             tot[4] += shape_cost(shape_fields[f])
     return tot
 def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
-               pvq=False, sr=0, n2=0, sblock=SHAPE_BLOCK, pvq_compact=False, W=None):
+               pvq=False, sr=0, n2=0, sblock=SHAPE_BLOCK, pvq_compact=False, W=None,
+               rank=False, rank_model=None):
     """
     The mirror of write_frame, and the only path a decoder takes. It returns E, b and the
     mantissas; the caller reconstructs with reconstruct_bands, which is the same function the
@@ -2988,6 +3427,9 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
     and the gains arrive without their fixed top bit. It is taken from the header rather than
     guessed for the same reason the fill flag is - a decoder that inferred which field a file has
     is a decoder that decodes some files wrong.
+
+    rank is the header's RANK_FLAG, and rank_model is this channel's half of the adaptive
+    model, carried across frames exactly as the writer carried its own.
     """
     # The counts field, both shapes, mirrored from write_frame. A prefix-free code decides the
     # rest of the frame, so a decoder never has to guess whether a list follows.
@@ -3078,7 +3520,8 @@ def read_frame(r, prev_E, prev_bits, width, fill=False, shape=False, reg=None,
         # its own bin count and its shape lands in the row padded to the widest, where those
         # columns stay exactly as silent as the padded mantissa columns do.
         at = np.flatnonzero(claims)
-        ks, qs, idxs = read_pvq_field(r, at, b, width, compact=pvq_compact, W=W)
+        ks, qs, idxs = read_pvq_field(r, at, b, width, compact=pvq_compact, W=W,
+                                      rank=rank, rank_model=rank_model)
         ws = np.asarray(W, np.int64).reshape(-1)[at]
         rows = [_pvq_shape_fast(int(idx), int(w), int(k))[::-1]
                 for idx, w, k in zip(idxs, ws, ks)]

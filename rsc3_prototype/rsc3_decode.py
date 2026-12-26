@@ -39,7 +39,7 @@ def _unstack(X3, edges, W):
 
 def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pvq=False,
                    progress=None, ms=False, sblock=st.SHAPE_BLOCK, pvq_compact=False,
-                   edges=None, W=None, fold=False, tns=False):
+                   edges=None, W=None, fold=False, tns=False, rank=False):
     """
     Rebuild the amplitude-domain coefficients using only what the stream says. The step comes
     from E and b in the file, and the amplitudes come out of reconstruct_bands, which is the
@@ -85,6 +85,11 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
     reconstruct_bands. It is a per-frame field and not a header-sized one, so a file's filter can
     be switched off frame by frame without the format changing. With the bit clear nothing is read
     and the reconstruction is what it always was, which is the whole point of flagging it.
+
+    rank is RANK_FLAG: the pyramid indexes arrive range-coded in one segment a frame, and
+    this channel's adaptive model is rebuilt here frame by frame from the decoded symbols,
+    exactly as the writer built its own. With the bit clear the indexes are at their fixed
+    widths and no model exists, which is what every older file has.
     """
     if pvq and not sr:
         raise ValueError("a pulse field needs the sample rate from the header")
@@ -98,6 +103,7 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
     else:
         nb = st.band_grid(n_coef, width)
     r = st.Reader(payload)
+    rank_model = st._RankModel() if rank else None
     reg = st.shape_reg(sr, n2, width, edges=edges) if shape else None
     X = np.zeros((nfr, n_coef))
     prev_E = np.zeros(nb, np.int64)
@@ -114,7 +120,8 @@ def decode_channel(payload, nfr, n2, width, fill=False, shape=False, sr=None, pv
         if fill or shape or pvq:
             got = st.read_frame(r, prev_E, prev_b, width, fill=fill, shape=shape, reg=reg,
                                 pvq=pvq, sr=sr or 0, n2=n2, sblock=sblock,
-                                pvq_compact=pvq_compact, W=W)
+                                pvq_compact=pvq_compact, W=W, rank=rank,
+                                rank_model=rank_model)
             if pvq:
                 E, b, mant, codes, words, pulses = got
             elif shape:
@@ -174,6 +181,7 @@ def main():
     erb = bool(h["flags"] & st.ERB_FLAG)
     fold = bool(h["flags"] & st.FOLD_FLAG)
     tns = bool(h["flags"] & st.TNS_FLAG)
+    rank = pvq and bool(h["flags"] & st.RANK_FLAG)
     edges = W = None
     if erb:
         edges, W = r3.stream_edges(n2, h["sr"], h["width"], erb=True)
@@ -198,7 +206,8 @@ def main():
                                  fill=bool(h["flags"] & st.FILL_FLAG),
                                  shape=bool(h["flags"] & st.SHAPE_FLAG), sr=h["sr"],
                                  pvq=pvq, progress=bar.step, ms=ms and i == 0, sblock=sblock,
-                                 pvq_compact=pvq_compact, edges=edges, W=W, fold=fold, tns=tns)
+                                 pvq_compact=pvq_compact, edges=edges, W=W, fold=fold, tns=tns,
+                                 rank=rank)
             if ms and i == 0:
                 X, mask = got
                 frames.append(X)
@@ -238,6 +247,8 @@ def main():
              if h['flags'] & st.PVQ_FLAG else "")
           + (", pulse counts and gain top bits derived from the depths"
              if pvq_compact else "")
+          + (", pyramid shape indexes range-coded"
+             if h['flags'] & st.RANK_FLAG else "")
           + (", mid/side on the marked bands"
              if h['flags'] & st.MS_FLAG else "")
           + (", frames filtered along frequency"

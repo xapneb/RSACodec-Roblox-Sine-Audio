@@ -178,6 +178,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
     fold = bool(flags & st.FOLD_FLAG)
     pvq = bool(flags & st.PVQ_FLAG)
     pvq_compact = bool(flags & st.PVQ_COMPACT_FLAG)
+    rank = bool(flags & st.RANK_FLAG)
     # The shape width is a header field. Rebuilding the file at the function default
     # while the CLI wrote a different width makes a correct decoder look broken.
     sblock = st.shape_block(flags)
@@ -247,6 +248,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
             _, mask = dec.decode_channel(p0, As[0].shape[0], n2, width, fill=fill, shape=shape,
                                          sr=sr, pvq=pvq, ms=True, sblock=sblock,
                                          pvq_compact=pvq_compact, edges=edges, W=W, fold=fold,
+                                         rank=rank,
                                          tns=bool(flags & st.TNS_FLAG))
             mask = np.asarray(mask, np.uint8)
             if not np.any(mask):
@@ -299,7 +301,7 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
         p, rc = enc.encode_channel(As[c], sr, (budget_all[c] if budget_all is not None else budget),
                                    psycho=psycho, want_cost=False, fill=fill,
                                    mode=mode, shape=shape, pvq=pvq, pvq_cap=cap, sblock=sblock,
-                                   pvq_compact=pvq_compact, pvq_refine=refine, fold=fold,
+                                   pvq_compact=pvq_compact, pvq_refine=refine, rank=rank, fold=fold,
                                    ms=(mask if ms and c == 0 else None),
                                    **({"A_db": 20.0 * np.log10(np.maximum(np.abs(As[c]), 1e-30)),
                                        "thr": enc_thr[c], "tns": tns_all[c]} if tns else {}))
@@ -307,11 +309,12 @@ def one(src, kbps, n2=4096, extra=(), mode="safe", tag="", name=None, quiet=0.0)
             X, got_mask = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill,
                                              shape=shape, sr=sr, pvq=pvq, ms=True, sblock=sblock,
                                              pvq_compact=pvq_compact, edges=edges, W=W, fold=fold,
+                                             rank=rank,
                                              tns=tns)
         else:
             X = dec.decode_channel(p, As[c].shape[0], n2, width, fill=fill, shape=shape,
                                    sr=sr, pvq=pvq, sblock=sblock, pvq_compact=pvq_compact,
-                                   edges=edges, W=W, fold=fold, tns=tns)
+                                   edges=edges, W=W, fold=fold, tns=tns, rank=rank)
         recons.append(rc)
         decs.append(X)
     if mask is not None and got_mask is not None:
@@ -637,6 +640,15 @@ for extra, tag in (((), "-pvq"), (("--no-pvq-compact",), "-pvqold")):
         except Exception as e:
             FAILS.append(f"{FIXTURES[0][1]}@{br} {tag}: {e}")
             print(f"  {FIXTURES[0][1]}  target {br} {tag}   *** {str(e)[:200]}")
+
+# The range-coded segment is per-frame grammar with a model carried across the channel, so its
+# failure mode is a model that desyncs mid-file and decodes the tail to the wrong shapes while
+# the head stays clean. One arm on the compact field, where the segment is the common case.
+try:
+    one(FIXTURES[0][0], 24, extra=("--pvq", "--rank"), tag="-rank", name=FIXTURES[0][1])
+except Exception as e:
+    FAILS.append(f"{FIXTURES[0][1]}@24 rank: {e}")
+    print(f"  {FIXTURES[0][1]}  target 24 rank   *** {str(e)[:200]}")
 
 # The prediction filter is the only flag in this grammar that changes samples rather than fields, so
 # it gets its own trip through the two CLIs, and both halves of the claim get read: with the flag on,

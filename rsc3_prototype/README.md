@@ -40,6 +40,7 @@ _listen_fill.py         cuts the A/B clips the listening decision still needs
 _tns_probe.py           rate-matched sweep of prediction-filter arms, scored by EAR
 _tns_gate.py            which frame gate the filter ships with, measured per fixture
 _tns_ab.py              the listening pairs for the shipped prediction configuration
+_rank_index_probe.py    index space vs distinct combinadic indexes for pyramid bands
 _reservoir_model.py     the reservoir's ceiling, priced without a buffer model
 _reservoir_real.py      the same arms written to files, rate matched on bytes and not on targets
 _reservoir_floor.py     per-frame score for those arms, with the plane floor as a dial
@@ -1207,8 +1208,42 @@ trick that costs side info is charged **inside** the budget or the comparison do
 
 - The shape rank is charged `ceil(log2 count(n,K))` per band, and measured on the ERB geometry
   that ceiling tax is 15 b/f against an exact code - not worth a range coder, a state-syncing
-  reader and a new flag yet. If real entropy over the shape distribution is ever bought, that
-  is the number to beat.
+  reader and a new flag yet. On the flat grid with pyramids, `_rank_index_probe.py` measures the
+  same charge against the indexes the encoder actually produces: for a 32-bin band the index
+  space is 96,376,832 (k=6) up to 9.1e31 (k=64), while only 2,597 to 12,071 distinct indexes
+  ever occur. That support number turned out to be the wrong target: the indexes span the whole
+  codebook, so coding their bits - with per-bit or prefix-tree probabilities - buys almost
+  nothing (measured: 1.3% of the file at 24 kbit/s). What repeats is the pulse vector itself,
+  frame to frame.
+
+  **It is built now, as `--rank` (RANK_FLAG, header bit 12, needs `--pvq`).** A range coder
+  (binary E1/E2/E3 renormalisation, frequencies out of 4096) over the combinadic walk - last
+  coordinate first, pulses remaining as the state - with adaptive frequencies conditioned on
+  (previous frame's pulse at this bin, pulses remaining). Coding the walk instead of the
+  index's bits is what buys the temporal context. One segment per frame behind a 24-bit length,
+  with a 1-bit fallback: each frame is measured both ways and written fixed when the segment
+  cannot win, and the model learns from the fixed form too (the decoder unrankes those indexes
+  and teaches it the same symbols), so a cold model is not starved by losing its first frames.
+  Through both CLIs, pyramid fields, drift at flush padding:
+
+  | file | arm | bytes | ES |
+  |---|---|--:|--:|
+  | `_cat15` @ budget 1933 | fixed | 90,369 | 24.639 |
+  | `_cat15` @ budget 1933 | `--rank` | **81,798 (-9.5%)** | 24.639 |
+  | `_soup15` @ budget 1441 | fixed | 90,465 | 17.323 |
+  | `_soup15` @ budget 1441 | `--rank` | 90,529 (+0.07%) | 17.323 |
+
+  At matched `--bitrate 24` the rate solve spends the saving on depth and lands 24.05 kbit/s at
+  ES 24.652 on `_cat15` against the fixed field's 24.09 at 24.639 - a tenth of a percent of
+  quality for 9.5% of the bytes, because the depth auction saturates (past the saturation depth
+  a step buys gain precision, not shape). At 12 kbit/s on `_cat15` it reads +0.08 dB. On
+  `_soup15` and `_cat15hf` the segment essentially never wins and the fallback writes the fixed
+  field at +1 bit a frame. So this is a bytes-at-same-quality win on sustained material, not the
+  +1-2 dB it was hoped for, and it is charged inside the budget: the rate solve measures the
+  segment on whole-file slices, because a 48-frame sample pays the model's warm-up per slice
+  and reads 0.958 where the file itself reads 0.911, which landed the rate 5% under target
+  until the slices were made whole. Flag off is byte-identical (`AB64C67E…42FE` on `_cat15` at
+  24 kbit/s, scalar default), and `test_roundtrip.py` runs one rank arm.
 - **The masking threshold gates what may be bought; the waterfill decides what is bought, and they
   are not the same question.** In `_price_chunk` the threshold appears only as
   `legal = (thr < level) & (A > thr)`, and `bits_from_prices` then takes the `budget` highest prices

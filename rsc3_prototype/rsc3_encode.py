@@ -139,7 +139,8 @@ def _mask_bits(ms):
 
 
 def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
-                sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None, floor_db=None):
+                sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None, floor_db=None,
+                rank=False):
     """Bits write_frame will emit for these frames, plus the mid/side mask.
 
     With pyramids, the gain exponent is the band energy and the shape bits are
@@ -190,7 +191,7 @@ def _field_bits(A, sr, budget, A_db, thr, fill, shape, mode, pvq=False, ms=None,
         shapes = st.shape_window(lvl, bits, reg, sblock)
     return (int(st.frame_costs(E, bits, mant, WIDTH, fill_levels=fills,
                                shape_fields=shapes, pvq_costs=pvq_costs,
-                               pvq_compact=pvq_compact, W=BW).sum())
+                               pvq_compact=pvq_compact, W=BW, rank=rank).sum())
             + _mask_bits(ms)
             # The order comes from the coefficient count, the same derivation the writer uses, so a
             # model that priced a different number of count bits is caught by the drift check
@@ -230,7 +231,7 @@ def _price_runs(nfr):
 
 def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
                progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False, tns=None,
-               floor_db=None):
+               floor_db=None, rank=False):
     """File bits per frame, priced on the file rather than on a sample of it.
 
     `plane_budget_for` dials against this, so it is the number the whole encode is sized by: a bias
@@ -258,14 +259,15 @@ def _price_bpf(A, A_db, thr, sr, budget, fill, shape, mode, pvq=False, ms=None,
                             fill, shape, mode, pvq=pvq,
                             ms=None if ms is None else ms[s:s + w], sblock=sblock,
                             pvq_compact=pvq_compact,
-                            tns=None if tns is None else tns[s:s + w], floor_db=floor_db)
+                            tns=None if tns is None else tns[s:s + w], floor_db=floor_db,
+                            rank=rank)
         frames += w
     return bits / frames
 
 
 def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, psycho,
                      ms_all=None, progress=None, sblock=st.SHAPE_BLOCK, pvq_compact=False,
-                     tns_all=None):
+                     tns_all=None, rank=False):
     """Plane count whose written fields land on target_bpf file bits per frame.
 
     A waterfill plane is one coefficient bit, or one step of band depth when
@@ -299,7 +301,7 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
         if hit is None:
             vals = [_price_bpf(A, Adb, thr, sr, budget, fill, shape, mode, pvq=pvq,
                                ms=ms, progress=progress, sblock=sblock,
-                               pvq_compact=pvq_compact, tns=tns)
+                               pvq_compact=pvq_compact, tns=tns, rank=rank)
                     for A, (Adb, thr), ms, tns in zip(A_all, prepared, ms_all, tns_all)]
             hit = sum(vals) / len(vals)
             cache[budget] = hit
@@ -331,37 +333,58 @@ def plane_budget_for(A_all, prepared, sr, target_bpf, fill, shape, mode, pvq, ps
     chosen = solve(target_bpf)
     if not pvq:
         return chosen
-    bits = 0
-    frames = 0
-    model_bits = 0
-    for A, (Adb, thr), ms, tns in zip(A_all, prepared, ms_all, tns_all):
-        starts, win = _sample_starts(A.shape[0])
-        for s in starts:
-            w = min(win, A.shape[0] - s)
-            payload, _ = encode_channel(
-                A[s:s + w], sr, chosen, psycho=psycho, fill=fill, mode=mode,
-                shape=shape, build_recon=False, A_db=Adb[s:s + w], thr=thr[s:s + w],
-                pvq=True, ms=None if ms is None else ms[s:s + w],
-                progress=None if progress is None else (lambda n=1: progress()),
-                sblock=sblock, pvq_compact=pvq_compact, tns=None if tns is None else tns[s:s + w])
-            bits += len(payload) * 8
-            frames += w
-            model_bits += _field_bits(A[s:s + w], sr, chosen, Adb[s:s + w], thr[s:s + w],
-                                      fill, shape, mode, pvq=pvq,
-                                      ms=None if ms is None else ms[s:s + w], sblock=sblock,
-                                      pvq_compact=pvq_compact,
-                                      tns=None if tns is None else tns[s:s + w])
-    model = model_bits / frames if frames else 0.0
-    got = bits / frames if frames else 0.0
-    if model <= 0.0 or got <= 0.0:
-        return chosen
+
+    def measure(budget):
+        bits = 0
+        frames = 0
+        model_bits = 0
+        for A, (Adb, thr), ms, tns in zip(A_all, prepared, ms_all, tns_all):
+            if rank:
+                # A whole file, not a sample: the segment's model warms up over the
+                # channel, so a 48-frame slice pays that learning again per slice and
+                # reads a ratio the full file never sees - measured 0.958 on slices
+                # against 0.911 on the file those slices were taken from, which lands
+                # the rate 5% under target no matter how often it is re-solved.
+                runs = [(0, A.shape[0])]
+            else:
+                starts, win = _sample_starts(A.shape[0])
+                runs = [(s, min(win, A.shape[0] - s)) for s in starts]
+            for s, w in runs:
+                payload, _ = encode_channel(
+                    A[s:s + w], sr, budget, psycho=psycho, fill=fill, mode=mode,
+                    shape=shape, build_recon=False, A_db=Adb[s:s + w], thr=thr[s:s + w],
+                    pvq=True, ms=None if ms is None else ms[s:s + w],
+                    progress=None if progress is None else (lambda n=1: progress()),
+                    sblock=sblock, pvq_compact=pvq_compact, rank=rank,
+                    tns=None if tns is None else tns[s:s + w])
+                bits += len(payload) * 8
+                frames += w
+                model_bits += _field_bits(A[s:s + w], sr, budget, Adb[s:s + w], thr[s:s + w],
+                                          fill, shape, mode, pvq=pvq,
+                                          ms=None if ms is None else ms[s:s + w], sblock=sblock,
+                                          pvq_compact=pvq_compact, rank=rank,
+                                          tns=None if tns is None else tns[s:s + w])
+        model = model_bits / frames if frames else 0.0
+        got = bits / frames if frames else 0.0
+        return got / model if model > 0.0 and got > 0.0 else 1.0
+
     # Model against writer, on the same frames. Reading the payload off a few runs and dividing it by
     # the model's whole-file mean does not measure what this correction is for - it measures where
     # the samples happened to fall, and on long files that quietly puts the rate back over target.
-    ratio = got / model
+    # With rank coding the ratio itself moves as the budget does - deeper shapes are the ones the
+    # segment predicts better, so a ratio measured at the fixed-width budget understates the
+    # saving at the budget it leads to - and one correction lands the file short by the difference.
+    # The rank arm therefore measures twice; the fixed arm's one pass is what every landed rate in
+    # this file's history was measured with, and it stays.
+    ratio = measure(chosen)
     if abs(ratio - 1.0) < 0.02:
         return chosen
-    return solve(target_bpf / ratio)
+    chosen = solve(target_bpf / ratio)
+    if rank:
+        ratio = measure(chosen)
+        if abs(ratio - 1.0) >= 0.02:
+            chosen = solve(target_bpf / ratio)
+    return chosen
 
 
 def reservoir_budget_for(A_all, prepared, sr, target_bits, floor_planes, fill, shape, mode,
@@ -662,7 +685,7 @@ def _ms_groups_from_row(row, nb, group):
 def ms_mask_rdo(L, R, sr, budget, width=None, edges=None, widths=None,
                 quiet=MS_QUIET, group=None, psycho=True, fill=True, shape=False,
                 mode="safe", pvq=False, pvq_cap=0, pvq_compact=False, pvq_refine=False,
-                fold=False, sblock=st.SHAPE_BLOCK, tns_order=None, tns_gate="band",
+                rank=False, fold=False, sblock=st.SHAPE_BLOCK, tns_order=None, tns_gate="band",
                 base=None, lam_factor=2.0, lam=None, max_sweeps=2, cache=None):
     """Choose the mid/side group mask by rate/distortion search instead of the quiet rule.
 
@@ -739,7 +762,7 @@ def ms_mask_rdo(L, R, sr, budget, width=None, edges=None, widths=None,
             _p, rec, cost = encode_channel(
                 Ar, sr, budget, psycho=psycho, want_cost=True, fill=fill, mode=mode,
                 shape=shape, A_db=Adb, thr=thr, pvq=pvq, pvq_cap=pvq_cap,
-                pvq_compact=pvq_compact, pvq_refine=pvq_refine, fold=fold,
+                pvq_compact=pvq_compact, pvq_refine=pvq_refine, rank=rank, fold=fold,
                 sblock=sblock, ms=(row[None, :] if ci == 0 else None), tns=tns_k)
             recs.append(rec)
             bits += int(cost.sum())
@@ -885,7 +908,7 @@ def tns_field_bits_all(tns_all, order):
 def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe",
                    shape=False, build_recon=True, A_db=None, thr=None,
                    pvq=False, pvq_cap=0, progress=None, ms=None, sblock=st.SHAPE_BLOCK,
-                   pvq_compact=False, pvq_refine=False, fold=False, plan=None,
+                   pvq_compact=False, pvq_refine=False, rank=False, fold=False, plan=None,
                    tns=None, floor_db=None):
     """
     Returns (payload, recon), where recon is built by the shared reconstruct_bands - the same
@@ -920,6 +943,12 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
     sides deriving that count from what the file already says. That is said out loud rather than
     quietly ignored: a stream whose band counts are only knowable to the machine that wrote them is
     not a stream.
+
+    rank range-codes the pyramid shape indexes (st.RANK_FLAG) instead of writing each at the
+    fixed ceil(log2 count(n,K)) width. The adaptive model is this channel's state - created
+    here, carried across its frames, and discarded with the payload - because the decoder
+    rebuilds it the same way from the same symbols and no model is ever sent. It changes
+    only the bits, not a sample: at one depth map the reconstruction is the compact field's.
 
     tns, when set, is the per-frame quantised reflection coefficients this file's prediction
     filter was fitted to: (nfr, order), with an all-zero row meaning the frame was not filtered.
@@ -959,6 +988,9 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
                          f"file: the compact field derives each band's pulse count from its own "
                          f"depth, and a cap is a number the decoder is never told. Use "
                          f"--no-pvq-compact to cap pulses")
+    if rank and not pvq:
+        raise ValueError("the rank-coded segment is a pyramid field: with pvq off there is "
+                         "no shape index to range-code")
     if ms is not None:
         ms = np.asarray(ms, np.uint8)
         if ms.shape != (nfr, nb):
@@ -1066,6 +1098,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
         plan("", 0)
     recon = np.zeros((nfr, nc)) if build_recon else None
     w = st.Writer()
+    rank_model = st._RankModel() if rank else None
     prev_E = np.zeros(nb, np.int64)
     prev_b = np.zeros(nb, np.int64)
     cost = np.zeros(6, np.int64) if want_cost else None
@@ -1098,7 +1131,7 @@ def encode_channel(A, sr, budget, psycho, want_cost=False, fill=True, mode="safe
             spent += st.write_tns(w, tns[f], st.tns_order(2 * nc))
         E, field = st.write_frame(w, E, b, mant, prev_E, prev_b, WIDTH,
                                   fill=words, shape=sf, pvq=recs, pvq_compact=pvq_compact,
-                                  W=BW)
+                                  W=BW, rank=rank, rank_model=rank_model)
         if want_cost:
             cost += np.array(field, np.int64)
             cost[1] += spent
@@ -1272,6 +1305,18 @@ def main():
                          "refined file from a placed one, so this needs no flag and old files "
                          "read unchanged. The placer's one-step-argmax misses combinations "
                          "(two mid bins beating one high bin), which is what this buys back")
+    ap.add_argument("--rank", "--rank-entropy", dest="rank", action="store_true",
+                    help="range-code the pyramid shape indexes instead of writing each at the "
+                         "fixed ceil(log2 count(n,K)) width. A range coder over the combinadic "
+                         "walk (last coordinate first, pulses remaining as the state, "
+                         "frequencies conditioned on the previous frame's pulse at the same "
+                         "bin, learned across the file and rebuilt by the "
+                         "decoder from the same symbols) pays for the distribution the placer "
+                         "actually uses - a few thousand small indexes in a codebook of up to "
+                         "2**107 - rather than for the codebook. The gains and counts stay as "
+                         "the compact field writes them; the indexes become one length-prefixed "
+                         "segment a frame. Needs --pvq, and says so in header bit 12. The "
+                         "segment is inside the budget like every other field")
     ap.set_defaults(pvq_compact=None)
     ap.add_argument("--shape-block", dest="shape_block", choices=("auto", "1", "2", "4", "8"),
                     default="auto",
@@ -1357,6 +1402,9 @@ def main():
                          f"band's own depth, and a cap is a number the decoder is never told, so "
                          f"the file would decode one way here and another way anywhere else. "
                          f"Add --no-pvq-compact to cap pulses")
+    if args.rank and not args.pvq:
+        raise SystemExit("--rank range-codes pyramid shape indexes, and with --pvq off there "
+                         "is no shape index to code. Add --pvq, or drop --rank")
     # One geometry for the whole file, chosen before the rate solve so the solve and the
     # payload agree, and written to the header so the decoder reads what was written. Band width
     # belongs to that choice, and is taken below because its rule needs the sample rate.
@@ -1513,13 +1561,13 @@ def main():
                     pair0, prep0, sr, args.bitrate * 1000.0 / (sr / (N2 // 2)),
                     fill_fields, args.fill_shape, args.fill_mode, args.pvq, psycho,
                     ms_all=[ms0, None], sblock=sblock, pvq_compact=args.pvq_compact,
-                    tns_all=tns0)
+                    tns_all=tns0, rank=args.rank)
             bar.set_label("mid/side")
             ms_cand = ms_mask_rdo(
                 A_all[0], A_all[1], sr, search_budget, width=WIDTH, edges=EDGES, widths=BW,
                 psycho=psycho, fill=fill_fields, shape=args.fill_shape, mode=args.fill_mode,
                 pvq=args.pvq, pvq_cap=args.pvq_cap, pvq_compact=args.pvq_compact,
-                pvq_refine=args.pvq_refine, fold=args.fold, sblock=sblock,
+                pvq_refine=args.pvq_refine, rank=args.rank, fold=args.fold, sblock=sblock,
                 tns_order=tns_fit_order, tns_gate=args.tns_gate, base=base_ms)
             ms_rows = ms_cand if np.any(ms_cand) else None
         if ms_rows is not None:
@@ -1607,7 +1655,8 @@ def main():
             chosen = plane_budget_for(A_all, prepared, sr, target_bpf, fill_fields,
                                       args.fill_shape, args.fill_mode, args.pvq, psycho,
                                       ms_all=ms_all, progress=bar.pump, sblock=sblock,
-                                      pvq_compact=args.pvq_compact, tns_all=tns_all)
+                                      pvq_compact=args.pvq_compact, tns_all=tns_all,
+                                      rank=args.rank)
     elif args.reservoir:
         # Same file, spread out. The target is what the flat dial spends this budget for, so
         # --budget N --reservoir moves the same N planes' worth of bits between frames and does
@@ -1653,7 +1702,7 @@ def main():
                                          progress=bar.step, plan=plan, ms=ms_all[ci],
                                          sblock=sblock,
                                          pvq_compact=args.pvq_compact,
-                                         pvq_refine=args.pvq_refine, fold=args.fold,
+                                         pvq_refine=args.pvq_refine, rank=args.rank, fold=args.fold,
                                          tns=tns_all[ci])
             payloads.append(p)
             recons.append(rc)
@@ -1707,6 +1756,7 @@ def main():
           + (", high dead bands folded up from live content" if args.fold else "")
           + (", pyramid vectors on every live band" if args.pvq else "")
           + (", counts and gain top bits derived, not sent" if args.pvq_compact else "")
+          + (", pyramid shape indexes range-coded" if args.rank else "")
           + (", mid/side mask chosen by the quiet-band rule"
              if ms_rows is not None and args.ms_heuristic else
              (", mid/side mask chosen by rate/distortion search"
@@ -1739,6 +1789,7 @@ def main():
                              | (st.MS_FLAG if ms_rows is not None else 0)
                              | (st.ERB_FLAG if args.erb_bands else 0)
                              | (st.TNS_FLAG if tns_on else 0)
+                             | (st.RANK_FLAG if args.rank else 0)
                              | (st.shape_block_shift(sblock) << st.SHAPE_BLOCK_SHIFT_W
                                 if args.fill_shape and sblock != st.SHAPE_BLOCK else 0),
                        gain=gain)
