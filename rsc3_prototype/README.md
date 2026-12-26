@@ -700,7 +700,7 @@ trick that costs side info is charged **inside** the budget or the comparison do
   through both CLIs; `test_stream.py` checks the group helpers against the stream's own grouping on
   both grids, ragged tail included. Nobody has listened to RDO against the heuristic yet.
 
-- **Cross-frame bit allocation is worth at most about +1 dB, and it needs no new syntax.** Two
+- **Cross-frame bit allocation is worth up to about +2.5 dB, and it needs no new syntax.** Two
   separate claims, both measured. First the format question, because it decides the design: the
   header's plane count is not read during reconstruction. Patching a real file's budget word from
   343 to 3767, payload left byte-identical, decodes to identical samples - `read_frame` recovers
@@ -711,20 +711,66 @@ trick that costs side info is charged **inside** the budget or the comparison do
   quantiser's own error law, and compares one budget for the file against a budget per frame chosen
   as the convex hull of each frame's (bits, error) points, spent by marginal utility:
 
-  | file | 24 kbit/s | 64 kbit/s |
-  |---|--:|--:|
-  | `_cat15hf` | +0.96 dB | +0.86 dB |
-  | `_soup15` | +1.22 dB | +0.05 dB |
-  | `_cat15` | +0.17 dB | 0.00 dB |
+  | file | 24 kbit/s | 64 kbit/s | spread at 24 kbit/s (p95 / p5) |
+  |---|--:|--:|--:|
+  | `_cat15` | **+2.54 dB** | +0.02 dB | 1596 / 0 b/f |
+  | `_soup15` | **+2.40 dB** | +0.23 dB | 2147 / 0 b/f |
+  | `_cat15hf` | +0.99 dB | **+1.48 dB** | 1506 / 110 b/f |
 
-  Read those as ceilings and not as wins, for three reasons that all cut the same way: the per-frame
-  arm is the convexified optimum with a perfect reservoir and no buffer model, the rate it spends is
-  mantissas only so the operating point sits about 15% deep of the shipping file, and the hull is
-  happy to hand zero planes to a frame the mask has closed, which is a thing nobody will want to
-  hear. At 64 kbit/s there is effectively nothing to win, which is what a flat rate-distortion curve
-  looks like from inside a waterfill. A Lagrange multiplier is the wrong tool for that curve for the
-  same reason it is wrong here: the points are quantised, so a frame jumps from spend everything to
-  spend nothing inside one value of it and the target is never landed.
+  Read those as ceilings and not as wins, for two reasons that cut the same way: the per-frame arm is
+  the convexified optimum with a perfect reservoir and no buffer model, and the rate it spends is
+  mantissas only, so the operating point sits about 15% deep of the shipping file. A Lagrange
+  multiplier is the wrong tool for that curve for the same reason it is wrong here: the points are
+  quantised, so a frame jumps from spend everything to spend nothing inside one value of it and the
+  target is never landed.
+
+  **The ugliest cell in that table is not the prize, and that is measured.** The per-frame arm hands
+  *zero* planes to the fifth percentile of frames on `_cat15` and `_soup15`, which reads like the
+  whole gain is just refusing to pay for silence. So the model was run with a floor: every frame must
+  be bought at least that fraction of the mean frame's bits, and the hull is cut to start above it.
+  Same total, same arithmetic, rate matched to the bit, and the gain is nowhere near the free frames:
+
+  | floor: every frame gets ≥ | 0, nothing guaranteed | 0.25 × mean | 0.5 × mean |
+  |---|--:|--:|--:|
+  | `_cat15` | +2.54 | +2.54 | +2.50 |
+  | `_soup15` | +2.40 | +2.15 | +1.79 |
+  | `_cat15hf` | +0.99 | +0.91 | +0.76 |
+
+  At a quarter of the mean the gain is unchanged; at half it gives back 0.05 to 0.6 dB. So a
+  reservoir does not need the right to starve frames to earn its keep, which is the difference between
+  an arithmetic curiosity and something buildable. Two things the floor did expose, both worth knowing
+  before anyone writes code. Guaranteeing the mean to every frame does not fit the budget: the 1.0
+  floor buys 10 to 22% more bits than the file has, so its numbers (+1.20 / +1.10 / -0.01 dB at 1021 /
+  1123 / 946 b/f against a 871 / 917 / 863 budget) are an overspend and not a rate-matched result. And
+  23 of `_cat15`'s 353 frames, and 26 of `_soup15`'s, have a hull with exactly one point: every band
+  closed, so there is no purchasable option to guarantee and no amount of budget changes their error.
+  Those frames are not cheap, they are unreachable, and a reservoir helps them in neither arm.
+
+  **The first version of this table read +0.96/+1.22/+0.17 and it was understating the prize, by the
+  same geometry bug two other probes are described for in this file.** It called `geometry` with a
+  width and then read `enc.WIDTH` back, got the module's 16, and priced 128 bands where the encoder
+  writes 64. Pinning the width back to 16 reproduces those three numbers exactly, so nothing else was
+  different. But the obvious explanation is false, and the control run says so: a reservoir spends
+  spread, and the spread is *the same* either way - `_cat15` reaches 1595 b/f at p95 with 32-bin bands
+  against 1613 with 16, and both give a free frame at p5. So the frames were no more uneven in bits
+  than they had been, which means the win is not in how unevenly the file divides up.
+
+  What moved is the error side of the ledger. At a fixed plane count the same frame lands 3.2 dB
+  higher with wide bands (uniform arm 34.87 against 31.66), while the per-frame arm rises 5.6 dB on
+  the same clip (37.41 against 31.84). A band's depth is a `max` over the bins in it, so a wider band makes the
+  error a frame gets at a given budget depend much more sharply on whether that budget crossed the
+  bin that dominates it - for the frames that need more it costs a whole band, for the ones that need
+  less it is free. The uniform arm pays that step on every frame; the hull does not, because it chose
+  the frame and the budget together. That is the reason the prize doubled, and it is worth writing
+  down that it was measured and not derived, because the shape of the argument says the opposite.
+
+  The fix also takes away a conclusion that was doing work elsewhere. `_cat15hf` at 64 kbit/s gains
+  1.48 dB, so "there is nothing to win at high rate" was a 16-bin artifact and not a flat
+  rate-distortion curve; `_cat15` at 64 kbit/s still gains nothing, so the shape is fixture-dependent
+  and not a rate story. Nothing here is built. The claim is that the format already permits it and
+  the prize is a couple of dB at the rates this project is actually pitched at, which is more than
+  everything else in this file currently moves, and that makes it the first candidate worth an
+  actual buffer model.
 
 - **ERB now combines with `--pvq`, and the pyramid is where the ragged grid pays most.** A pyramid
   is bought in codebooks sized by the bins a pulse can sit in, so the flat grid's fixed width was
@@ -1210,8 +1256,8 @@ trick that costs side info is charged **inside** the budget or the comparison do
      Live 12-18 kHz content is now worth protecting; cheaper description of dead bands is separate
      and still open.
 
-- **Frequency-axis prediction ships behind `--tns`, off, and it is worth a few tenths of a dB where
-  there is something to predict.** `tns_analysis` fits a low-order all-pole filter to the *decodable*
+- **Frequency-axis prediction ships behind `--tns`, off, and at a matched rate it is not a gain at
+  all.** `tns_analysis` fits a low-order all-pole filter to the *decodable*
   envelope of a frame and writes its reflection coefficients, so the decoder runs the inverse
   (`lpc_inverse`, JIT) on bins it already has, and the encoder's noise gets a spectrum instead of a
   floor. The decoder calls that inverse one frame at a time, and an earlier `>= 4096` size gate sent
@@ -1219,50 +1265,75 @@ trick that costs side info is charged **inside** the budget or the comparison do
   per-frame path on the JIT (`_cat15hf`, 15 s stereo, budget 256: decode 11.4 -> 1.07 s, encode
   4.70 -> 2.01 s, payload and decoded wav byte-identical). The response is applied per band before the threshold shift is folded in, which is the same
   "the ceiling is restated per band" the mask already does, and the side info is priced inside the
-  budget by the rate model, so the drift check is what says what it costs. Measured through both CLIs
-  on 15 s stereo clips, rate-matched to the byte against the flag-off arm, scored by EAR (negative is
-  better), at 30 dB margin which is what ships:
+  budget by the rate model. Measured through both CLIs on 15 s stereo clips, both arms asked for
+  `--bitrate 24` so both arms got it, at 30 dB margin which is what ships. EAR reads
+  lower-is-better, so a negative delta is the filter winning:
 
-  | fixture | EAR | side info | frames filtered | what it says |
-  |---|---:|---:|---:|---|
-  | `_soup15` | -0.82 | 10.0 b/f | 78% | the case the feature is for |
-  | `hold` | -0.72 | 9.3 b/f | 75% | the case for sustained material |
-  | `_cat15hf` | -0.16 | 9.1 b/f | 73% | mostly 12-18 kHz, which a listener said to protect |
-  | `bike` | -0.01 | 11.1 b/f | 95% | filters almost everything and buys nothing |
-  | `_cat15` | +0.01 | 5.4 b/f | 44% | a tone in a quiet room is already flat |
+  | fixture | bytes off / tns | fitted ES | EAR | worst band |
+  |---|--:|--:|--:|--:|
+  | `_cat15` | 90,340 / 90,381 | -0.54 dB | +0.00 | **-2.17 dB** |
+  | `_cat15hf` | 90,332 / 90,294 | -0.37 dB | -0.06 | +0.06 dB |
+  | `_soup15` | 90,281 / 90,374 | **-1.70 dB** | +0.05 | -0.42 dB |
 
-  Two things that table says which the metric-only version of this did not. The rate is matched here,
-  so no cell is a rate advantage wearing a quality hat: `bike` pays 11.1 b/f for a filter that does
-  nothing for it, which is the shape of the risk if this is ever defaulted on. And `_soup15`'s EAR
-  gain arrives while its ES goes *down* (16.75 → 14.79 dB), because the filter moves error rather than
-  removing it, and ES charges for movement.
+  Three things come out of that table. The filter loses ES on every clip, and the two sides wrote the
+  same number of bytes, so no cell is a rate advantage wearing a quality hat. EAR has nothing to say
+  about any of it - |Δ| ≤ 0.06 dB, which is noise and not one metric disagreeing with another. And the
+  one column that does improve is the worst band, by 2.17 dB on `_cat15`: what the filter buys is the
+  flattest band's error, paid for out of the mean. If `--tns` is ever defended, it will be defended on
+  that column and not on EAR.
 
-  **The two columns come from two different runs, and they do not have to agree.** EAR is measured by
-  `_tns_gate.py`, which is mono and runs with no mid/side; the frames-filtered and side-info columns
-  are the shipping stereo CLI. The gate is a function of the mask and mid/side changes the mask, so the
-  same fixture reads 83-97% of frames filtered in one and 44-78% in the other. Not a contradiction, not
-  a reason to trust either one more, but no EAR number here was measured on the same file as the
-  percentage sitting next to it.
+  **The EAR column that used to sit here does not reproduce, and the reason is worth more than the
+  number.** That table said -0.82 dB on `_soup15` and was captioned measured through both CLIs on 15 s
+  stereo clips, rate matched to the byte. It was not measured through the CLIs and it was not stereo:
+  it came from `_tns_gate.py`, which is mono, sets `pvq=True, pvq_compact=True`, and scores
+  `encode_channel`'s own reconstruction (`r3.synthesise(rec * ...)`, line 96) instead of a decoded
+  file. And fourth, invisible when that file was written, it set its geometry with
+  `enc.geometry(n2, sr, auto_width(bpf))` - and `geometry` publishes `WIDTH_PAD` and not `WIDTH`, the
+  `global WIDTH` line being one that only `main` runs. So every arm that probe measured ran 16-bin
+  bands against a codec writing 32. That is the exact failure `auto_width`'s own docstring warns about,
+  in a second probe, and it means no number from `_tns_gate.py` was comparable to anything the CLI
+  produced. One line fixes it and it is fixed; nothing in the codec was ever affected, because the
+  encoder sets both.
+
+  **The reproduction adds that the EAR gain was never the filter's.** Running that probe's protocol
+  with one ingredient moved at a time - `_soup15`, same mono file, same 16-bin bands, same
+  reconstruction: EAR delta **-0.685 with pyramids on, +0.130 with them off**. Everything else was
+  held, so the improvement that table credited to `--tns` belongs to the pyramid codebook, and the
+  filter was the one variable in the room that did not cause it.
 
   **At the shipped margin the frame gate is inert, and that is the measurement, not an opinion.** A
   frame gets a filter only when the biggest lift a band wants exceeds the least-protected bin in that
   band by `TNS_BAND_MARGIN_DB`, and it reads lift against masking either band-relative (`band`, the
-  default) or bin-relative (`bin`). Rate-matched on all five fixtures, `band m30`, `bin m30` and *no
-  gate* are the same file, byte for byte. Loosening it is what cost gain: at 12 dB the rule rejected
-  frames that paid and gave part of the gain back (-0.46 instead of -0.82 on `_soup15`). So the gate
-  is a guard rail for material outside this set and not a rate saving, and no claim about it should
-  mention bytes. `bike` is the fixture that makes it worth keeping: 95% of its frames filtered, EAR
-  unmoved, worst bin 16.4 to 16.2 dB - the filter spends there and changes nothing audible, and the
-  gate as measured does not stop it.
+  default) or bin-relative (`bin`). `band m30`, `bin m30` and *no gate* write the same file - not the
+  same size, the same payload hash - on `_cat15`, `_cat15hf` and `_soup15`, with mid/side off and with
+  the heuristic mask lit, at each file's own plane count for 24 kbit/s. Loosening it is a real change
+  and not a free dial: `band m12` alters the payload and drops frames filtered from 90.9% to 83.0 on
+  `_soup15`'s unrotated pair. So the gate is a guard rail for material outside this set and not a rate
+  saving, and no claim about it should mention bytes.
 
-  **What is not settled is whether it is worth a listener's time.** The metric says a few fixtures
-  move and the rest do not, which is exactly where a metric opinion is not a decision. The pairs are
-  in `listening/`, written by both CLIs (`_tns_ab.py` encodes and decodes a 15 s stereo clip per arm,
-  bracket-searching the second arm's budget against the first arm's byte count and printing the
-  residual, so a pair that did not converge says so instead of hiding it), so the percentage the
-  encoder prints is the percentage being listened to - the first version of that script encoded mono
-  with mid/side off, and its gate reported 91% of `_soup15` against the shipped path's 78%. Until one
-  of these is listened to this entry describes a shipping configuration and not a verdict.
+  That paragraph is re-measured and not inherited. It used to rest on `_tns_gate.py`, whose geometry
+  bug is described above, and whose arms were mono and pyramid-coded; the byte-identity
+  claim is one of the few things from that probe that survived contact with the encoder's own
+  geometry, and it now rests on stereo scalar arms run with `enc.WIDTH` set the way `main` sets it.
+  The same run reconciles a number this file used to flag as a contradiction: 90.9% of frames filtered
+  with mid/side off and 78.2% with the mask lit is one harness and one variable, not two measurements
+  that refuse to agree.
+  **What is not settled is whether it is worth a listener's time, and the metrics have now said all
+  they have to say.** ES says the filter costs, EAR says nothing, and the worst band says it moves the
+  flattest one. That is not a close call waiting for an argument, it is a configuration waiting for a
+  pair that can carry a preference, and the pairs in `listening/` carry one they cannot. Measured on
+  the files as they sit - both sides written by both CLIs, one gain from the worst peak of the two,
+  which is the rule and not an accident - the `--tns` side comes out quieter by 1.27 dB of RMS on
+  `_soup15` and 2.88 dB on `bike`, while the two peaks line up to 0.00 dB. So the rule did exactly
+  what it claims and what is left is the codec: the filter moves the decode's own gain, +2.98 dB on
+  `_soup15` against +1.83 without it. Two fixtures are clean by this test (`cat15` +0.00 dB,
+  `cat15hf` +0.01 dB) and three are not (`soup15`, `bike`, and `hold` at +1.53 dB of peak). Closing
+  this means fitting each arm's gain against its own source before the pair is written, which is the
+  same k that gain-fitted ES already charges for, and it does not hide a real difference: if the
+  filter's error is level-dependent, the fitted pair still shows it. `bike` is also the fixture the
+  guard rail was kept for, and that cell - 95% of frames filtered, nothing bought - came from the same
+  probe this entry is correcting, so it is a reason to keep a rule and not a measured cost. Until a
+  level-fitted pair is listened to, this entry describes a shipping configuration and not a verdict.
 
   Verification is split, because the two claims need different instruments. The syntax is covered:
   field round-trip across orders 1/2/8 with padded columns and off-frame coverage, estimator == writer

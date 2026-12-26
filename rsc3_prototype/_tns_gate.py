@@ -74,8 +74,14 @@ def main():
         nfr = st.frame_count(len(x), N2)
         A = r3.amplitude(r3.analyse(x, N2)[0], N2)
         nc = A.shape[1]
-        enc.geometry(N2, sr, enc.auto_width(TARGET_BPF), erb=False)
+        # `geometry` publishes the padded geometry and nothing else; `main` has the global WIDTH line
+        # that goes with it, and a probe that calls geometry without that line runs 16-bin bands
+        # against a codec that writes 32. This is the exact mistake auto_width's docstring warns
+        # about, so it is set here the way main sets it, and it is why this probe's numbers were
+        # never comparable to anything that came out of the CLI.
+        enc.WIDTH = enc.auto_width(TARGET_BPF)
         r3.BAND_WIDTH = enc.WIDTH
+        enc.geometry(N2, sr, enc.WIDTH, erb=False)
         A_db = 20.0 * np.log10(np.maximum(np.abs(A), 1e-30))
         thr_a = r3.threshold_dbfs(A_db, sr, nc, psycho=True)
         print(f"== {name}  {sr} Hz  {nfr} frames  n2={N2}  width={enc.WIDTH}  dur={DUR:g}s",

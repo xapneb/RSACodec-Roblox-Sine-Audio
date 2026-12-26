@@ -52,14 +52,33 @@ N2 = 4096
 CHUNK = 24
 
 
-def run(path, dur, kbps, erb=False, quiet=False, grid=41):
+def run(path, dur, kbps, erb=False, quiet=False, grid=41, floor=0.0):
+    """Price one budget for the file against a budget per frame.
+
+    `floor` is the part of this that a builder would actually have to defend: the fraction of the
+    mean frame's bits that every frame is guaranteed. A perfect reservoir gives silent frames zero
+    planes, and on a sparse clip most of the prize can be that and nothing else.
+    """
     t0 = time.time()
     x, sr = librosa.load(path, sr=48000, mono=True, duration=dur)
     x = np.ascontiguousarray(x, np.float64)
     nfr = st.frame_count(len(x), N2)
     target = kbps * 1000.0 / (sr / (N2 // 2))
-    enc.geometry(N2, sr, enc.auto_width(target), erb=erb)
+    if erb:
+        raise NotImplementedError(
+            "this model is flat-grid only. Bands here are a rectangle - `A.reshape(nfr, nb, W)` and "
+            "`band_padded_max` across `W` - and the ERB grid is ragged, so nothing about that "
+            "reshape means anything. `geometry` would happily publish edges this function then "
+            "ignores, and a probe that prices one grid while describing another is how a claim "
+            "becomes unfalsifiable.")
+    # The width is the encoder's own rule for this rate, not the module default: `geometry` publishes
+    # WIDTH_PAD, and the `global WIDTH` line lives in main(). Read it the way _dead_signal does. A
+    # reservoir's whole prize is how much band granularity the waterfill is allowed to move, so
+    # pricing 16-wide bands for a codec that writes 32 does not just shift the rate, it changes the
+    # answer: narrower bands flatten band_padded_max and make a dead band cost half as much to open.
+    enc.WIDTH = enc.auto_width(target)
     r3.BAND_WIDTH = enc.WIDTH
+    enc.geometry(N2, sr, enc.WIDTH, erb=False)
     W = enc.WIDTH
     A = r3.amplitude(r3.analyse(x, N2)[0], N2)
     nc = A.shape[1]
@@ -148,6 +167,21 @@ def run(path, dur, kbps, erb=False, quiet=False, grid=41):
             h.append(p)
         hulls.append(h)
 
+    forced = np.zeros(nfr)
+    if floor > 0.0:
+        need = floor * uB / nfr
+        for f in range(nfr):
+            h = hulls[f]
+            j = 0
+            while j < len(h) - 1 and h[j][0] < need:
+                j += 1
+            forced[f] = h[j][0]
+            hulls[f] = h[j:]                 # the frame may not be seen below this, so the hull starts here
+        # A frame whose hull is one point buys nothing at any budget: the mask closed every band it
+        # has, so there is no purchasable option to guarantee it and the floor passes straight over
+        # it. That is the part of the guarantee a builder cannot make, and it is worth counting.
+        no_floor = int((forced == 0.0).sum())
+
     seg = []
     for f, h in enumerate(hulls):
         for i in range(1, len(h)):
@@ -157,8 +191,8 @@ def run(path, dur, kbps, erb=False, quiet=False, grid=41):
                 seg.append((d / b, f, i, b))
     seg.sort(key=lambda s: -s[0])
     prefix = np.zeros(nfr, np.int64)
-    spent = np.zeros(nfr)
-    left = float(uB)
+    spent = forced.copy()
+    left = float(uB) - float(forced.sum())
     for _u, f, i, b in seg:
         if i == prefix[f] + 1 and b <= left:      # a step needs the cheaper one, and the cash
             prefix[f] += 1
@@ -176,11 +210,18 @@ def run(path, dur, kbps, erb=False, quiet=False, grid=41):
               f"(target {target:.0f} b/f, width {W}, {nb} bands, {nc} bins)", flush=True)
         print(f"   uniform    B={P[i_u]:7d}    model ES {es_u:6.2f} dB  bits {uB:12.0f}"
               f"  {uB / nfr:7.1f} b/f", flush=True)
-        print(f"   per-frame  41-step hull  model ES {es_a:6.2f} dB  bits {B_a:12.0f}"
+        print(f"   per-frame  {len(P)}-step hull{'' if floor == 0.0 else f' floor {floor:.2f}'}"
+              f"   model ES {es_a:6.2f} dB  bits {B_a:12.0f}"
               f"  {B_a / nfr:7.1f} b/f   gain {es_a - es_u:+5.2f} dB", flush=True)
         print(f"   bits/frame   p5 {np.percentile(b_a, 5):8.1f} "
               f"p50 {np.percentile(b_a, 50):8.1f} p95 {np.percentile(b_a, 95):8.1f} "
               f"max {b_a.max():8.1f}  (uniform {uB / nfr:8.1f})", flush=True)
+        if floor > 0.0:
+            over = B_a - uB
+            paid = (f"rate NOT matched, overspent {100 * over / uB:.1f}%" if over > 100.0
+                    else f"{B_a / nfr:.1f} b/f, matched")
+            print(f"   floor          {no_floor:3d} of {nfr} frames had no option to guarantee"
+                  f"   {paid}", flush=True)
         print(f"   moved        {int((spent > 0).sum())}/{nfr} frames spent above the free point,"
               f" {int((b_a >= P[i_u]).sum())} above the uniform budget,"
               f" leftover {left:6.0f} b   {time.time() - t0:.0f}s", flush=True)
@@ -197,4 +238,5 @@ if __name__ == "__main__":
         for br in [int(v) for v in os.environ.get("BR", "24,64").split(",")]:
             run(p, float(os.environ.get("DUR", "15")), br,
                 erb=os.environ.get("ERB", "0") == "1",
-                grid=int(os.environ.get("GRID", "41")))
+                grid=int(os.environ.get("GRID", "41")),
+                floor=float(os.environ.get("FLOOR", "0")))

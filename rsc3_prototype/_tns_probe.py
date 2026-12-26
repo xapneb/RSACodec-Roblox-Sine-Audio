@@ -136,8 +136,12 @@ def main():
         x = np.ascontiguousarray(x, np.float64)
         nfr = st.frame_count(len(x), n2)
         A0 = r3.amplitude(r3.analyse(x, n2)[0], n2)
-        enc.geometry(n2, sr, enc.auto_width(TARGET_BPF), erb=False)
+        # `geometry` publishes WIDTH_PAD, and the `global WIDTH` line lives in main(). A probe that
+        # calls geometry without that line codes at the module default of 16 bins while the encoder
+        # writes 32, so every number it prints is about a file nobody ships. Set it the way main does.
+        enc.WIDTH = enc.auto_width(TARGET_BPF)
         r3.BAND_WIDTH = enc.WIDTH
+        enc.geometry(n2, sr, enc.WIDTH, erb=False)
         nc = A0.shape[1]
         print(f"== {name}  {sr} Hz  {nfr} frames  n2={n2}  width={enc.WIDTH} "
               f"order={st.tns_order(n2)}  dur={dur}", flush=True)
