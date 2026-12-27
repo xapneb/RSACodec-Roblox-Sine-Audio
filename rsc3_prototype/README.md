@@ -1244,6 +1244,66 @@ trick that costs side info is charged **inside** the budget or the comparison do
   and reads 0.958 where the file itself reads 0.911, which landed the rate 5% under target
   until the slices were made whole. Flag off is byte-identical (`AB64C67E…42FE` on `_cat15` at
   24 kbit/s, scalar default), and `test_roundtrip.py` runs one rank arm.
+- **Narrowing the bass bands is a loss, and the ERB grid is already narrower than it looks.**
+  The idea was a split step: about one ERB below a crossover, four and a half above, so a file
+  pays for partial resolution at 300 Hz and stops paying scalefactors for whole octaves of mask
+  up top. It would have been a header bit (the geometry is derived, so nothing can be sent) and
+  it measured at a matched rate on three fixtures, with the uniform step as control on both
+  sides - the grid is one function both tools call, so a probe can patch it and no shipped line
+  is touched:
+
+  | grid | bands | `_cat15` | `_soup15` | `_cat15hf` |
+  |---|--:|--:|--:|--:|
+  | dz 3.0 (shipped) | 38 | **29.03** | **17.15** | **12.55** |
+  | dz 2.0 | 42 | 28.30 | 16.39 | 11.68 |
+  | 1 kHz 1.5→4.5 | 43 | 24.47 | 15.68 | 11.04 |
+  | 1 kHz 1.0→4.5 | 49 | 19.64 | 14.23 | 10.51 |
+  | 2 kHz 1.0→4.5 | 54 | 19.66 | 14.28 | 10.16 |
+
+  Every cell is the same byte length and the same `10*log10(signal/error)` on the time-domain
+  reconstruction, so the difference is allocation and nothing else. The premise was backwards:
+  `erb_band_edges` at dz 3.0 is already 6 bins wide below ~164 Hz, so the split had nothing to
+  offer but 2- and 3-bin bands, and the damage is monotone in how narrow the bass goes. That has
+  a mechanism rather than a vibe behind it: `shape_bits = width * b`, so a 2-bin band's pyramid
+  collapses to almost no K while the scalefield is still charged for the band. Bits were being
+  paid for bands that could not spend them. No bit was added, no `SPLIT_FLAG` exists, and the
+  probe that measured it is not in the tree, because a null does not need a file to keep it
+  honest.
+- **The null holds without partials, and the axis flips on stationary noise.** The argument for
+  the loss was about partials, so the fair test is material that has none: white noise, flat per
+  bin, and pink, made by shaping white noise so the power is 1/f and checked at -3.01 dB/octave
+  before any encode ran. 5.5 s each, every arm on `--pvq`, same 24 kbit/s:
+
+  | fixture | flat 32 | dz 3.0 | dz 2.0 | dz 4.5 | split 1k 1.0/4.5 | split 2k 1.0/6.0 |
+  |---|--:|--:|--:|--:|--:|--:|
+  | white noise | 1.38 | **1.41** | 1.07 | 1.31 | 1.39 | 1.31 |
+  | pink noise | **6.43** | 5.55 | 5.16 | 5.99 | 4.68 | 4.73 |
+
+  White is nearly blind - a spread of 0.3 dB across seven geometries is not a finding, it is what
+  the codec does when there is no masking to buy and it regenerates the signal instead of coding
+  it. Pink carries the message: the uniform grid beats every ERB arm, and *coarser* ERB is better,
+  which is the reverse of the tonal ordering, where dz 4.5 sat 1.5 dB behind dz 3.0. The `scale`
+  column is the mechanism and it moves with the loss (35.3 b/f at dz 3.0, 55.2 at the 1 kHz split,
+  64.6 at the 2 kHz split): on a stationary spectrum there is nothing for a narrow bass band to
+  buy, so the extra bands are pure overhead. One calibration so this is not over-read - on the
+  real noise-like file `_soup15` the same pair is 17.242 flat against 17.145 ERB, so between the
+  uniform grid and ERB on real noise the gap is a tenth of a dB, and what the synthetic fixture
+  shows is a mechanism rather than a shipping decision. The split loses on all of it either way.
+- **A field bound was one bit short, and it failed by refusing to write rather than by reading
+  wrong.** `gap_bits(n)` was `ceil(log2(n-1))` for a field whose values run 0 to n-1, so the
+  bound was right everywhere except where `n-1` is a power of two. Two places read their `n` off
+  geometry: a band's own width in a mantissa run field, and the mid/side mask's group count. Nine
+  groups is 33 to 36 bands, which is what `--erb-bands` builds at 22050 Hz, and a mask whose only
+  mid/side group is the last one hands the writer an 8 in a field that said 3 bits: `write_ms`
+  raised `value 8 does not fit 3 bits` and no file was written. Same class in a 9-bin band whose
+  lone mantissa sits at the last bin. It survived because every flat-grid band count and width is
+  a power of two, so the failing shape only occurs on the ragged grid at rates nobody runs.
+  `gap_bits`/`gap_bits_w` now say `ceil(log2(width))`, which moves the field only for widths of
+  the form 2**k + 1 (3, 5, 9, 17, 33) and leaves every power of two alone - which is why the
+  shipped arms re-run byte for byte: `AB64C67E…42FE` on `_cat15` at 24 kbit/s, the `--pvq --rank`
+  arm still 90,243 B at 24.05 kbit/s / ES 24.652, and the ERB arm still 90,402 B / ES 29.027.
+  `test_stream.py` checks the bound both ways, and `test_roundtrip.py` got an `-erb22` arm on a
+  synthesised 22050 Hz file, the one geometry nobody else in the directory stands in for.
 - **The masking threshold gates what may be bought; the waterfill decides what is bought, and they
   are not the same question.** In `_price_chunk` the threshold appears only as
   `legal = (thr < level) & (A > thr)`, and `bits_from_prices` then takes the `budget` highest prices
