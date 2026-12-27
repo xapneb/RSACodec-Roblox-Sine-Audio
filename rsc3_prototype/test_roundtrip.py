@@ -453,6 +453,29 @@ if not FIXTURES:
     FIXTURES.append((SUBSTITUTE, "synth"))
     print("  SUBSTITUTE FIXTURE: no cam/ij wav in rsc2_testing_lab, so this ran on a 6 s synthesized"
           " stereo file. The round trip is real; the coverage is not the lab's.")
+
+# One fixture is built regardless of what the lab owns, because the geometry it stands in for is
+# not in any collection: 22050 Hz on the ERB grid is 36 bands, which is nine mid/side groups, and
+# nine groups is where the mask's gap field was one bit short of the largest value it can be
+# handed. The encoder raised instead of writing the file, so no stored file could ever have shown
+# it - the only way to keep that closed is to make the file here.
+ERB22 = os.path.join(HERE, "_rt_erb22.wav")
+_sr22 = 22050
+_t22 = np.arange(int(6.0 * _sr22)) / _sr22
+_rng22 = np.random.default_rng(11)
+_env22 = 0.5 + 0.5 * (np.floor(_t22 * 2.0) % 2)
+_x22 = np.column_stack([
+    0.50 * np.sin(2 * np.pi * 196.0 * _t22) * _env22 + 0.25 * np.sin(2 * np.pi * 1320.0 * _t22)
+    + 0.06 * np.sin(2 * np.pi * 5200.0 * _t22) + 0.03 * _rng22.standard_normal(_t22.size),
+    0.40 * np.sin(2 * np.pi * 247.0 * _t22) * _env22 + 0.30 * np.sin(2 * np.pi * 990.0 * _t22)
+    + 0.05 * np.sin(2 * np.pi * 7600.0 * _t22) + 0.03 * _rng22.standard_normal(_t22.size)])
+_x22 = _x22 / np.max(np.abs(_x22)) * 0.95
+o = wave.open(ERB22, "wb")
+o.setnchannels(2)
+o.setsampwidth(2)
+o.setframerate(_sr22)
+o.writeframes(np.round(_x22 * 32767.0).astype("<i2").tobytes())
+o.close()
 for src, name in FIXTURES:
     for br in (128, 10):
         try:
@@ -460,6 +483,14 @@ for src, name in FIXTURES:
         except Exception as e:  # a crash is a failure, not a skip
             FAILS.append(f"{name}@{br}: {e}")
             print(f"  {name}  target {br}   *** {str(e)[:200]}")
+
+# The nine-group geometry, written and read through both tools at a rate no other arm here uses.
+# This is the file that used to raise out of write_ms instead of being written.
+try:
+    one(ERB22, 24, extra=("--erb-bands", "--pvq"), tag="-erb22", name="erb22")
+except Exception as e:
+    FAILS.append(f"erb22@24: {e}")
+    print(f"  erb22  target 24   *** {str(e)[:200]}")
 # The loud fill levels each run by its own energy and sends no slope, so it writes different
 # words than the default and shares nothing but the field widths. It gets its own round trip for
 # that reason: a bug in how the two modes get written would otherwise only show up as audio.

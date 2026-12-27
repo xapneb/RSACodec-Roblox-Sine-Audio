@@ -244,14 +244,24 @@ _FILL_MAX = (1 << FILL_BITS) - 1
 FILL_TILT_BITS = 2
 FILL_TILT = (0.0, -12.0, -28.0, -60.0)
 
-# Field widths. GAP_BITS carries a run of skipped bins inside a band, so it must reach
-# width-1; a band holds `width` mantissas, so the count reaches width. Both are 4 and 5 for
-# the 16-bin bands this codec uses, and deriving them beats hard-coding 16 like the first
-# draft did, which spent 2.4 kbit/s advertising that a band had fewer than 32768 entries.
+# Field widths. A gap names a skipped run inside something `width` slots long, so its values
+# run 0 to width-1 and the field must be ceil(log2(width)); a count reaches width itself, so
+# count_bits is the wider ceil(log2(width + 1)). Both are 4 and 5 for the 16-bin bands this
+# codec uses, and deriving them beats hard-coding 16 like the first draft did, which spent
+# 2.4 kbit/s advertising that a band had fewer than 32768 entries.
+#
+# The first version of gap_bits read that boundary as ceil(log2(width - 1)) - close enough to
+# be invisible until width - 1 was a power of two, where the field is one bit short of the
+# largest value it can be handed. It is not a decode bug, because the writer refuses to put
+# the value in: a mid/side mask on nine groups (an ERB grid of 33 to 36 bands, which is what
+# 22050 Hz builds, and the same shape shows up as a 9- or 17-bin band in a mantissa field)
+# raised "value 8 does not fit 3 bits" out of write_ms and never wrote a file. Every width
+# that is a power of two is untouched, which is why no flat-grid file ever noticed, and the
+# same is true of the shipped 48 kHz ERB widths (6, 7, 8, 11, 15, 21, 29, 40, 55, 64).
 
 
 def gap_bits(width):
-    return max(int(np.ceil(np.log2(max(width - 1, 1)))) or 1, 1)
+    return max(int(np.ceil(np.log2(max(int(width), 2)))), 1)
 
 
 def count_bits(width):
@@ -275,8 +285,8 @@ def band_width_field(W, n=None):
 
 def gap_bits_w(W):
     """gap_bits over a stack of widths. Same arithmetic, so uniform and ragged agree."""
-    W = np.asarray(W, np.int64)
-    return np.maximum(np.ceil(np.log2(np.maximum(W - 1, 1))).astype(np.int64), 1)
+    W = np.maximum(np.asarray(W, np.int64), 2)
+    return np.ceil(np.log2(W)).astype(np.int64)
 
 
 def count_bits_w(W):

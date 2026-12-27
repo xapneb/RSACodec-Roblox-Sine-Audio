@@ -897,6 +897,64 @@ except ValueError:
     rejected_ms = True
 check("a split inside the partial mid/side group is refused", rejected_ms,
       "a group is one decision, tail included")
+# (g) The group count is the bound on the gap field, and the field is one bit short wherever
+#     that count lands on 2**k + 1: the sparse list has to name groups up to n-1, and the width
+#     was computed as ceil(log2(n-1)). So the mask whose only mid/side group is the last one
+#     raises "value 8 does not fit 3 bits" on nine groups, and raises on the write rather than
+#     corrupting the read. Nine groups is 33 to 36 bands, which is what ERB at 22050 Hz builds,
+#     so this is a file the encoder could not write and not a case that cannot happen.
+sparse_ok = True
+sparse_why = []
+for nb in (33, 36, 65, 129, 128):
+    row = np.zeros(nb, np.uint8)
+    row[((nb - 1) // cur.MS_GROUP) * cur.MS_GROUP:] = 1     # one decision: the last group
+    wl = cur.Writer()
+    spent_l = cur.write_ms(wl, row)
+    blob = wl.done()
+    got_l = cur.read_ms(cur.Reader(blob), nb)
+    if not (np.array_equal(got_l, row) and spent_l == cur.ms_bits(row)
+            and spent_l == cur._ms_row_bits(cur._ms_fold(row))):
+        sparse_ok = False
+        sparse_why.append(f"{nb} bands")
+check("the mask can name the last group, and charges for the name it wrote",
+      sparse_ok, "round trip and estimator agree for the sparse list on "
+      f"{[(int((nb + 3) // cur.MS_GROUP)) for nb in (33, 36, 65, 129, 128)]} groups"
+      + (f", failing on {sparse_why}" if sparse_why else ""))
+# (h) The same bound in both directions: it must cover a gap of width-1 inside a band, and it
+#     must not widen a width that is already a power of two, because every flat-grid file and
+#     the shipped ERB widths depend on that number not moving.
+pw = [cur.gap_bits(w) for w in (16, 32, 64)]
+def as_old(w):
+    """What gap_bits said before the bound was fixed, for comparison only."""
+    return max(int(np.ceil(np.log2(max(int(w) - 1, 1)))) or 1, 1)
+
+
+widen = [w for w in (3, 5, 9, 17, 33) if cur.gap_bits(w) == as_old(w) + 1]
+stable = [w for w in (6, 7, 8, 11, 15, 21, 29, 40, 55, 64)
+          if cur.gap_bits(w) == as_old(w)]
+check("the gap field covers width-1 and moves only the widths that were short",
+      pw == [4, 5, 6] and len(widen) == 5 and len(stable) == 10 and int(cur.gap_bits(9)) == 4,
+      f"16/32/64 still {pw}, the shipped ERB widths keep their field, and "
+      f"{widen} each gained the bit the value could need")
+# (i) The same field inside a band, where the geometry that hits it is a band whose own width
+#     lands on 2**k + 1 - 9-bin bands are what the ERB grid at 22050 Hz builds. A single
+#     mantissa at the last bin is a gap of 8, so that field is read at full value or not at all.
+W9 = np.full(4, 9, np.int64)
+m_gap = np.zeros((4, 9), np.int64)
+m_gap[0, 0] = 1
+m_gap[1, 8] = 1
+E_gap, b_gap = np.full(4, 21, np.int64), np.ones(4, np.int64)
+wg = cur.Writer()
+_, fd_gap = cur.write_frame(wg, E_gap, b_gap, m_gap, np.zeros(4, np.int64),
+                            np.zeros(4, np.int64), 9, W=W9)
+gap_written = wg.bits()
+e_g, b_g, m_g = cur.read_frame(cur.Reader(wg.done()), np.zeros(4, np.int64),
+                               np.zeros(4, np.int64), 9, W=W9)
+check("a lone mantissa at the last bin of a 9-bin band round-trips",
+      np.array_equal(m_g, m_gap) and np.array_equal(e_g, E_gap) and np.array_equal(b_g, b_gap)
+      and int(cur.gap_bits_w(W9)[0]) == 4 and gap_written > 0,
+      f"{gap_written} bits for four 9-bin bands, gap field "
+      f"{int(cur.gap_bits_w(W9)[0])} wide on 9 bins")
 rng_ms = np.random.default_rng(29)
 Lms = rng_ms.standard_normal((3, NC))
 Rms = rng_ms.standard_normal((3, NC))
